@@ -440,25 +440,44 @@ class BitVaultGUI:
                  bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
                  wraplength=760).pack(fill="x", pady=(4, 10))
 
-        docs = tk.Text(outer, height=17, wrap="word", bg=BG_PANEL, fg=FG,
+        docs = tk.Text(outer, height=20, wrap="word", bg=BG_PANEL, fg=FG,
                        font=("Segoe UI", 9), relief="flat", padx=12, pady=10,
                        selectbackground="#164E63", insertbackground=CYAN)
         docs.pack(fill="both", expand=True)
-        docs.insert("end", "1. TV shows — TVmaze (no account or API key needed)\n")
+        link_counter = {"n": 0}
+
+        def insert_link(url: str, label: str | None = None) -> None:
+            link_counter["n"] += 1
+            tag = f"link{link_counter['n']}"
+            docs.tag_configure(tag, foreground=CYAN, underline=True)
+            docs.tag_bind(tag, "<Button-1>", lambda _e, u=url: webbrowser.open(u))
+            docs.tag_bind(tag, "<Enter>", lambda _e: docs.configure(cursor="hand2"))
+            docs.tag_bind(tag, "<Leave>", lambda _e: docs.configure(cursor=""))
+            docs.insert("end", label or url, (tag,))
+
+        docs.insert("end", "1. TV shows - TVmaze (no account or API key needed)\n")
         docs.insert("end", "   TV show lookups work immediately with the free TVmaze API.\n\n")
-        docs.insert("end", "2. Movies & richer TV data — TMDB (free API key)\n")
-        docs.insert("end", "   a. Create a free account at https://www.themoviedb.org/signup\n")
-        docs.insert("end", "   b. Open https://www.themoviedb.org/settings/api\n")
-        docs.insert("end", "   c. Request an API key (choose Developer / personal use)\n")
-        docs.insert("end", "   d. Copy the 'API Key (v3 auth)' or 'Read Access Token (v4 auth)'\n")
-        docs.insert("end", "   e. Paste it below and click 'Save & continue'\n\n")
+        docs.insert("end", "2. Movies & richer TV data - TMDB (free API key)\n")
+        docs.insert("end", "   a. Create a free account: ")
+        insert_link("https://www.themoviedb.org/signup")
+        docs.insert("end", "\n   b. Open your API settings: ")
+        insert_link("https://www.themoviedb.org/settings/api")
+        docs.insert("end", "\n   c. Request an API key (choose Developer / personal use).\n")
+        docs.insert("end", "      - Application Name: BitVault (or anything you like)\n")
+        docs.insert("end", "      - Application URL: no website is needed. You can fill in your "
+                           "GitHub repo ")
+        insert_link("https://github.com/Urtrex/BitVault", "github.com/Urtrex/BitVault")
+        docs.insert("end", "\n        or simply http://localhost - TMDB accepts this for personal use.\n")
+        docs.insert("end", "      - Application Summary: e.g. 'Personal media library converter'.\n")
+        docs.insert("end", "   d. Copy the 'API Key (v3 auth)' or 'Read Access Token (v4 auth)'.\n")
+        docs.insert("end", "   e. Paste it below and click 'Save & continue'.\n\n")
         docs.insert("end", "How BitVault uses the key\n")
-        docs.insert("end", "   • New movie lookups need TMDB. TV shows use TMDB when a key is set,\n")
+        docs.insert("end", "   - New movie lookups need TMDB. TV shows use TMDB when a key is set,\n")
         docs.insert("end", "     otherwise TVmaze automatically.\n")
-        docs.insert("end", "   • The key is stored only on this computer in secrets.json\n")
+        docs.insert("end", "   - The key is stored only on this computer in secrets.json\n")
         docs.insert("end", "     (ignored by Git; it is never committed or uploaded).\n")
-        docs.insert("end", "   • Results are cached locally in metadata_cache.db for 30 days.\n")
-        docs.insert("end", "   • You can also set the environment variable BITVAULT_TMDB_API_KEY.\n\n")
+        docs.insert("end", "   - Results are cached locally in metadata_cache.db for 30 days.\n")
+        docs.insert("end", "   - You can also set the environment variable BITVAULT_TMDB_API_KEY.\n\n")
         docs.insert("end", "Attribution: This product uses the TMDB API but is not endorsed or "
                            "certified by TMDB. TV data is provided by TVmaze.\n")
         docs.configure(state="disabled")

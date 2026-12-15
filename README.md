@@ -102,9 +102,14 @@ folder; you can also set full paths in `config.toml`.
 6. Click **Start queue** and watch the status, progress and live log.
 
 On first start BitVault asks for a free **TMDB API key** and shows the steps
-inside the app (**API keys & help** button in the top-right corner). TV shows
-also work without any key via TVmaze. The key is stored locally in
-`secrets.json` (ignored by Git) and is never uploaded.
+(including clickable links) inside the app (**API keys & help** button in the
+top-right corner). TV shows also work without any key via TVmaze. The key is
+stored locally in `secrets.json` (ignored by Git) and is never uploaded.
+
+When requesting the TMDB key, TMDB asks for an **Application URL** — no website
+is needed. Fill in your GitHub repository URL (`https://github.com/Urtrex/BitVault`)
+or simply `http://localhost`; use `BitVault` as Application Name and a short
+description (e.g. "Personal media library converter") as Application Summary.
 
 > **Tip:** try **Preview only (dry-run)** first. It shows exactly what would be
 > encoded and where it would be placed, without changing anything.
