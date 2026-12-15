@@ -80,6 +80,9 @@ class SeriesConfig:
     backup_existing: bool = True
     prefer_surround_audio: bool = False
     season_lengths: list[int] = field(default_factory=list)
+    typical_episode_minutes: float = 0.0
+    use_disc_label_counts: bool = False
+    match_by_duration: bool = False
 
 
 @dataclass
@@ -176,6 +179,9 @@ def load_config(path: str | Path) -> Config:
             backup_existing=bool(val.get("backup_existing", True)),
             prefer_surround_audio=bool(val.get("prefer_surround_audio", False)),
             season_lengths=[int(x) for x in val.get("season_lengths", [])],
+            typical_episode_minutes=float(val.get("typical_episode_minutes", 0.0)),
+            use_disc_label_counts=bool(val.get("use_disc_label_counts", False)),
+            match_by_duration=bool(val.get("match_by_duration", False)),
         )
 
     ignore_folders = [str(x) for x in raw.get("movies", {}).get(

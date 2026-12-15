@@ -166,7 +166,8 @@ using `state.db`.
   - These preferences are stored locally in `ui_settings.json`.
 - **Start all shows**: one click queues every TV show configured under `[series]`
   in `config.toml` (skipping shows already waiting/running) and starts the queue,
-  so you can follow all of them in the queue progress and live log.
+  so you can follow all of them in the queue progress and live log. Progress counts
+  multi-episode files by their number of episodes, so every show reaches 100%.
 - **Online metadata for new movies/TV shows**: unresolved movie entries and
   unconfigured TV disc sets get a lookup button flow. A confirmation dialog shows
   the metadata candidates (title, year, original title, provider, overview) so
@@ -217,6 +218,18 @@ See `config.example.toml` for a fully commented example.
 - `keep_all_embedded`: keep all embedded subtitle tracks
 - `include_external_subs`, `srt_codeset`
 
+### `[series."Source Folder"]` with `disc_auto` example
+```toml
+[series."My Long Show (series)"]
+show = 'My Long Show'
+strategy = 'disc_auto'
+min_episode_minutes = 20
+max_episode_minutes = 110
+typical_episode_minutes = 44.5
+prefer_surround_audio = false
+backup_existing = true
+```
+
 ### `[metadata]`
 Online lookup for new titles:
 
@@ -247,11 +260,14 @@ One table per series source folder. Important keys:
 | Key | Meaning |
 |---|---|
 | `show` | Destination Plex show name (e.g. `My Show`, or `Another Show (2009)`) |
-| `strategy` | `disc_cumulative` (disc images with cumulative episode ranges) or `files_cumulative` (separate MKV/MP4 files per disc folder) |
+| `strategy` | `disc_cumulative` (disc images with cumulative episode ranges), `disc_auto` (automatic disc-to-episode mapping for multi-season sets) or `files_cumulative` (separate MKV/MP4 files per disc folder) |
 | `min_episode_minutes` / `max_episode_minutes` | duration filter to recognise real episodes and skip play-all/extra features |
 | `prefer_surround_audio` | when true, only surround-audio titles count as episodes (skips stereo bonus featurettes) |
 | `backup_existing` | back up the old Plex file before replacing it |
 | `season_lengths` | for new shows not in Plex yet, e.g. `[10]` or `[24, 24, 25]` |
+| `typical_episode_minutes` | (`disc_auto`) reference episode length used to count a double-length title as 2 episodes |
+| `match_by_duration` | (`disc_auto`) match source titles to existing Plex files by ffprobe duration; skips extras automatically |
+| `use_disc_label_counts` | (`disc_auto`) trim episode candidates to the episode range written on the disc folder |
 | `skip_disc_labels` | disc folder name parts to ignore (e.g. `['Bonus']`) |
 
 #### Strategy: `disc_cumulative`
@@ -259,6 +275,22 @@ For series stored as ISO images in folders like `Disk 5 (25-30)`. The range
 maps onto the existing Plex episodes of the show; double-length titles become
 multi-episode files like `My Show - S01E16-E17.mkv`. Existing `.mp4` files are
 backed up and replaced by `.mkv` files with the same episode name.
+
+#### Strategy: `disc_auto`
+For shows with many season/part/disc folders where folder names do not contain reliable
+cumulative episode ranges. Source folders like `Season 1`, `Serie 1`, `Part 2`,
+`Disc 1`, `Disk 3` are detected from the path and processed in order.
+
+- **Default (sequential):** episode titles on each disc are detected by duration
+  (`min_episode_minutes`/`max_episode_minutes`, optional `typical_episode_minutes` for
+  double-length episodes) and assigned in order to the existing Plex episodes of that
+  season. Extra or bonus discs without episode titles are skipped automatically.
+- **`match_by_duration = true`:** BitVault reads the durations of the existing Plex
+  files with ffprobe and matches each source title to the Plex file with the same
+  duration. This is ideal for shows with inconsistent bonus features or multi-part
+  episodes; unmatched bonus titles are ignored.
+- **`use_disc_label_counts = true`:** trims candidate titles to the episode range in the
+  disc folder name (e.g. `Disc 2 (5-8)` expects 4 episode units).
 
 #### Strategy: `files_cumulative`
 For series stored as separate video files in disc folders (for example

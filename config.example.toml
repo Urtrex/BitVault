@@ -103,3 +103,17 @@ skip_disc_labels = []
 backup_existing = false
 prefer_surround_audio = false
 season_lengths = [10]
+
+# Example 3: multi-season show with Season/Serie/Disc folders (automatic disc-to-episode mapping).
+# Add typical_episode_minutes to detect double-length episodes; set match_by_duration = true
+# to match source titles against existing Plex file durations (best for irregular bonus discs).
+[series."My Long Show (series)"]
+show = 'My Long Show'
+strategy = 'disc_auto'
+min_episode_minutes = 20
+max_episode_minutes = 110
+typical_episode_minutes = 44.5
+prefer_surround_audio = false
+backup_existing = true
+# match_by_duration = true
+# use_disc_label_counts = true

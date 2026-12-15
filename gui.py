@@ -1271,7 +1271,8 @@ class BitVaultGUI:
                     elif etype == "disc_start":
                         it["action"] = f"Disc {ev.get('label')} ({ev.get('index')}/{ev.get('count')})"
                     elif etype == "episode":
-                        it["processed"] = int(it.get("processed") or 0) + 1
+                        it["processed"] = (int(it.get("processed") or 0)
+                                           + int(ev.get("units", 1)))
                         it["action"] = f"{str(ev.get('status', '')).upper()}: {ev.get('target', '')}"
                         total = it.get("total") or 0
                         if total:

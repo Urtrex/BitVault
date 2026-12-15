@@ -17,7 +17,8 @@ from .power import AwakeGuard
 from .probe import ffprobe_json, verify_output
 from .series import (
     DISC_RE, DestShowIndex, DiscJob, EpisodeTask, PlanningError,
-    build_cumulative, discover_discs, plan_disc_tasks, scan_dest_show,
+    auto_remaining, build_cumulative, discover_discs, plan_auto_disc_tasks,
+    plan_disc_tasks, prepare_auto_state, scan_dest_show,
 )
 from .state import StateStore
 from .transfer import atomic_copy, permanent_delete, verify_size
@@ -188,6 +189,26 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
     if not discs:
         log("ERROR: no disc folders found.")
         return False
+    is_auto = scfg.strategy == "disc_auto"
+    auto_state = None
+    dest_durations: dict[Path, float] = {}
+    if is_auto:
+        try:
+            auto_state = prepare_auto_state(
+                discs, dest_index, match_by_duration=scfg.match_by_duration)
+        except PlanningError as exc:
+            log(f"ERROR: {exc}")
+            return False
+        if scfg.match_by_duration:
+            log("Reading existing Plex durations for duration matching...")
+            for f in dest_index.files:
+                try:
+                    info = ffprobe_json(ffprobe, f.path)
+                    dur_s = float((info.get("format") or {}).get("duration") or 0.0)
+                    if dur_s > 0:
+                        dest_durations[f.path] = dur_s
+                except Exception:  # noqa: BLE001
+                    pass
     emit(event="job_start", total_episodes=len(cumulative), discs=len(discs),
          show=scfg.show, mode="dry_run" if dry_run else "run")
     if dry_run:
@@ -202,24 +223,46 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
     stopped = False
 
     if dry_run:
+        auto_aborted_dry: set = set()
         for disc in discs:
-            log(f"\nDisc {disc.label}  ({disc.source.name}, bereik {disc.start}-{disc.end})")
+            if is_auto and disc.season in auto_aborted_dry:
+                log(f"\nDisc {disc.label}: skipped (earlier error in this season).")
+                continue
+            log(f"\nDisc {disc.label}  ({disc.source.name})")
             try:
                 scan_log = (cfg.paths.log_dir / _safe(scfg.show) / "_dryrun"
                             / f"{_safe(disc.label)}.scan.log")
                 titles, _ = scan_titles(hb, disc.source, log_path=scan_log)
-                tasks = plan_disc_tasks(disc, titles, dest_index, cumulative,
-                                        backup_show_root, scfg, show_dir)
+                if is_auto:
+                    tasks = plan_auto_disc_tasks(
+                        disc, titles, dest_index, auto_state, backup_show_root,
+                        scfg, show_dir, dest_durations=dest_durations,
+                        match_by_duration=scfg.match_by_duration)
+                    if not tasks:
+                        log("  (no episode titles on this disc - bonus/extra disc, skipping)")
+                else:
+                    tasks = plan_disc_tasks(disc, titles, dest_index, cumulative,
+                                            backup_show_root, scfg, show_dir)
             except Exception as exc:  # noqa: BLE001
                 log(f"  ERROR: {exc}")
                 failures += 1
                 all_ok = False
+                if is_auto:
+                    auto_aborted_dry.add(disc.season)
                 continue
             for task in tasks:
                 settings = make_settings(task.title, cfg.encoding, cfg.audio,
                                          cfg.subtitles)
                 for line in describe_task(task, settings):
                     log(line)
+        if is_auto:
+            remaining = auto_remaining(
+                {k: v for k, v in auto_state.items() if k not in auto_aborted_dry})
+            if remaining:
+                log(f"ERROR: auto mapping incomplete: {remaining} destination "
+                    f"episode/file(s) were not covered by the source discs.")
+                failures += 1
+                all_ok = False
         log(f"\nDry-run complete. Errors: {failures}")
         emit(event="job_end", success=0, skipped=0, failures=failures,
              stopped=False)
@@ -235,6 +278,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
             copy_futures[i] = copy_pool.submit(atomic_copy, d.source, d.local_copy)
 
     submit_copy(0)
+    auto_aborted: set = set()
     try:
         for i, disc in enumerate(discs):
             if should_stop is not None and should_stop():
@@ -243,6 +287,17 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                 break
             if i not in copy_futures:
                 submit_copy(i)
+            if is_auto and disc.season in auto_aborted:
+                fut = copy_futures.get(i)
+                if fut is not None:
+                    try:
+                        fut.result()
+                    except Exception:  # noqa: BLE001
+                        pass
+                permanent_delete(disc.local_copy.parent)
+                submit_copy(i + 1)
+                log(f"\nDisc {disc.label}: skipped (earlier error in this season).")
+                continue
             fut = copy_futures.get(i)
             if fut is None:
                 continue
@@ -254,6 +309,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                 permanent_delete(disc.local_copy.parent)
                 failures += 1
                 all_ok = False
+                if is_auto:
+                    auto_aborted.add(disc.season)
                 submit_copy(i + 1)
                 continue
             submit_copy(i + 1)
@@ -265,14 +322,24 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                         / "scan.log")
             try:
                 titles, _ = scan_titles(hb, disc.local_copy, log_path=scan_log)
-                tasks = plan_disc_tasks(disc, titles, dest_index, cumulative,
-                                        backup_show_root, scfg, show_dir)
+                if is_auto:
+                    tasks = plan_auto_disc_tasks(
+                        disc, titles, dest_index, auto_state, backup_show_root,
+                        scfg, show_dir, dest_durations=dest_durations,
+                        match_by_duration=scfg.match_by_duration)
+                    if not tasks:
+                        log("  (no episode titles on this disc - bonus/extra disc, skipping)")
+                else:
+                    tasks = plan_disc_tasks(disc, titles, dest_index, cumulative,
+                                            backup_show_root, scfg, show_dir)
             except Exception as exc:  # noqa: BLE001
                 log(f"[ERROR] planning {disc.label}: {exc}")
                 state.record_failure(disc.local_copy, 0, disc.label, str(exc))
                 permanent_delete(disc.local_copy.parent)
                 failures += 1
                 all_ok = False
+                if is_auto:
+                    auto_aborted.add(disc.season)
                 continue
 
             pending: list[EpisodeTask] = []
@@ -281,7 +348,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                     log(f"  [SKIP] {task.target.name} already done according to state.")
                     skipped += 1
                     emit(event="episode", status="skip", target=task.target.name,
-                         label=disc.label)
+                         label=disc.label, units=task.ep_end - task.ep_start + 1)
                     continue
                 if task.action == "skip_existing" or task.target.exists():
                     log(f"  [SKIP] {task.target.name} already exists in Plex.")
@@ -293,7 +360,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                         pass
                     skipped += 1
                     emit(event="episode", status="skip", target=task.target.name,
-                         label=disc.label)
+                         label=disc.label, units=task.ep_end - task.ep_start + 1)
                     continue
                 pending.append(task)
 
@@ -341,7 +408,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                         disc_error = True
                         all_ok = False
                         emit(event="episode", status="fail", target=task.target.name,
-                             label=disc.label)
+                             label=disc.label, units=task.ep_end - task.ep_start + 1)
                         continue
                     try:
                         if task.old_path is not None and task.old_path.exists():
@@ -379,7 +446,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                             + (f"; old file backed up: {task.backup_path}"
                                if task.backup_path else ""))
                         emit(event="episode", status="ok", target=task.target.name,
-                             label=disc.label)
+                             label=disc.label, units=task.ep_end - task.ep_start + 1)
                     except Exception as exc:  # noqa: BLE001
                         log(f"  [FAIL] processing {task.target.name}: {exc}")
                         state.record_failure(disc.local_copy,
@@ -389,7 +456,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                         disc_error = True
                         all_ok = False
                         emit(event="episode", status="fail", target=task.target.name,
-                             label=disc.label)
+                             label=disc.label, units=task.ep_end - task.ep_start + 1)
 
             freed = permanent_delete(work_root / _safe(disc.label))
             if freed:
@@ -402,6 +469,15 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
     finally:
         copy_pool.shutdown(wait=True)
         permanent_delete(work_root)
+
+    if is_auto:
+        remaining = auto_remaining(
+            {k: v for k, v in auto_state.items() if k not in auto_aborted})
+        if remaining:
+            log(f"ERROR: auto mapping incomplete: {remaining} destination "
+                f"episode/file(s) were not covered by the source discs.")
+            failures += 1
+            all_ok = False
 
     if all_ok and not stopped and cfg.delete_backups_on_success:
         freed = permanent_delete(backup_show_root)
@@ -597,7 +673,7 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                 log(f"  [SKIP] {task.target.name} already done according to state.")
                 skipped += 1
                 emit(event="episode", status="skip", target=task.target.name,
-                     label=disc["label"])
+                     label=disc["label"], units=task.ep_end - task.ep_start + 1)
                 continue
             if task.action == "skip_existing" or task.target.exists():
                 log(f"  [SKIP] {task.target.name} already exists in Plex.")
@@ -609,7 +685,7 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                     pass
                 skipped += 1
                 emit(event="episode", status="skip", target=task.target.name,
-                     label=disc["label"])
+                     label=disc["label"], units=task.ep_end - task.ep_start + 1)
                 continue
             pending.append(task)
 
@@ -658,7 +734,7 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                     disc_error = True
                     all_ok = False
                     emit(event="episode", status="fail", target=task.target.name,
-                         label=disc["label"])
+                         label=disc["label"], units=task.ep_end - task.ep_start + 1)
                     continue
                 try:
                     local_size = res.out_path.stat().st_size
@@ -688,7 +764,7 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                         f"({local_size / (1024 * 1024):.1f} MB, "
                         f"encode {res.elapsed:.0f}s)")
                     emit(event="episode", status="ok", target=task.target.name,
-                         label=disc["label"])
+                         label=disc["label"], units=task.ep_end - task.ep_start + 1)
                 except Exception as exc:  # noqa: BLE001
                     log(f"  [FAIL] processing {task.target.name}: {exc}")
                     state.record_failure(task.source_path or disc["folder"],
@@ -698,7 +774,7 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                     disc_error = True
                     all_ok = False
                     emit(event="episode", status="fail", target=task.target.name,
-                         label=disc["label"])
+                         label=disc["label"], units=task.ep_end - task.ep_start + 1)
         freed = permanent_delete(work_root / _safe(disc["label"]))
         if freed:
             log(f"  temporary copies permanently deleted ({freed / (1024 * 1024):.1f} MB).")
