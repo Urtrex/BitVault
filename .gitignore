@@ -1,0 +1,16 @@
+# Local / personal files (do not commit)
+config.toml
+queue.json
+state.db
+state.db-*
+logs/
+rename_logs/
+*.lnk
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# IDEs
+.idea/

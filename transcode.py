@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Command line interface for analysing and transcoding the media library.
+
+Examples:
+    python transcode.py --config config.toml --only "FRIENDS (series)" --dry-run --max-discs 2
+    python transcode.py --config config.toml --only "FRIENDS (series)" --run
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from media_organizer.config import load_config
+from media_organizer.pipeline import run_job
+from media_organizer.state import StateStore
+from media_organizer.tools import check_tools, resolve_tool
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
+
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", default=str(Path(__file__).with_name("config.toml")))
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true",
+                      help="Analyse and show a report only; change nothing.")
+    mode.add_argument("--run", action="store_true",
+                      help="Actually run (encode, upload, replace old Plex files).")
+    parser.add_argument("--only", action="append", default=None,
+                        help="Limit to one or more shows from [series] in config.toml "
+                             "(use the source folder name, e.g. 'FRIENDS (series)').")
+    parser.add_argument("--max-discs", type=int, default=None,
+                        help="Process only the first N discs (useful for testing).")
+    args = parser.parse_args(argv)
+
+    cfg = load_config(args.config)
+    try:
+        hb = resolve_tool(cfg.tools.handbrakecli, "HandBrakeCLI.exe")
+        ffprobe = resolve_tool(cfg.tools.ffprobe, "ffprobe.exe")
+        check_tools(hb, ffprobe)
+    except FileNotFoundError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    cfg.paths.log_dir.mkdir(parents=True, exist_ok=True)
+    run_log = cfg.paths.log_dir / ("run_" + datetime.now().strftime("%Y%m%d_%H%M%S")
+                                   + ("_dryrun" if args.dry_run else "") + ".log")
+
+    def log(msg: str) -> None:
+        line = f"{datetime.now():%H:%M:%S} {msg}"
+        print(line, flush=True)
+        with run_log.open("a", encoding="utf-8", errors="replace") as fh:
+            fh.write(line + "\n")
+
+    log(f"Config: {Path(args.config).resolve()}")
+    log(f"HandBrakeCLI: {hb}")
+    log(f"ffprobe: {ffprobe}")
+    log(f"Mode: {'DRY-RUN' if args.dry_run else 'RUN'}  log: {run_log}")
+
+    keys = args.only if args.only else list(cfg.series.keys())
+    unknown = [k for k in keys if k not in cfg.series]
+    if unknown:
+        log(f"ERROR: unknown show(s) {unknown}. Known: {list(cfg.series.keys())}")
+        return 2
+
+    state = StateStore(cfg.paths.state_db)
+    all_ok = True
+    try:
+        for key in keys:
+            scfg = cfg.series[key]
+            log(f"\n########## {key} -> {scfg.show} ##########")
+            ok = run_job(cfg, scfg, dry_run=args.dry_run, hb=hb,
+                         ffprobe=ffprobe, state=state, log=log,
+                         max_discs=args.max_discs)
+            all_ok = all_ok and ok
+    finally:
+        state.close()
+    log(f"\nFinished. Result: {'OK' if all_ok else 'WITH ERRORS'}  (log: {run_log})")
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

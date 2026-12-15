@@ -1,0 +1,693 @@
+"""Execution of series jobs: dry-run reports and real processing."""
+
+from __future__ import annotations
+
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from .analyzer import EncodeSettings, build_encode_args, duration_seconds, make_settings
+from .config import Config, SeriesConfig
+from .handbrake import run_encode
+from .hbscan import scan_titles
+from .probe import ffprobe_json, verify_output
+from .series import (
+    DISC_RE, DestShowIndex, DiscJob, EpisodeTask, PlanningError,
+    build_cumulative, discover_discs, plan_disc_tasks, scan_dest_show,
+)
+from .state import StateStore
+from .transfer import atomic_copy, verify_size
+
+ProgressCB = Callable[[dict], None] | None
+StopCB = Callable[[], bool] | None
+
+FILE_EXTS = {".mkv", ".mp4", ".m2ts", ".avi", ".mov", ".ts", ".wmv", ".m4v"}
+
+
+def _safe(name: str) -> str:
+    return re.sub(r'[<>:"/\\|?*]', "_", name).strip()
+
+
+def _natkey(text: str) -> list:
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", text)]
+
+
+@dataclass
+class EncodeResult:
+    task: EpisodeTask
+    settings: EncodeSettings
+    out_path: Path
+    log_path: Path
+    ok: bool
+    elapsed: float
+    errors: list[str]
+    local_src: Path | None = None
+
+
+def _encode_one(cfg: Config, hb: str, ffprobe: str, disc: DiscJob,
+                task: EpisodeTask, out_dir: Path, log_dir: Path) -> EncodeResult:
+    settings = make_settings(task.title, cfg.encoding, cfg.audio, cfg.subtitles)
+    out_path = out_dir / task.target.name
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if out_path.exists():
+            out_path.unlink()
+    except OSError:
+        pass
+    log_path = log_dir / (task.target.stem + ".log")
+    args = build_encode_args(
+        hb, disc.local_copy, int(task.title.get("Index", 0)), out_path,
+        settings, cfg.encoding, srt_codeset=cfg.subtitles.srt_codeset)
+    rc, elapsed = run_encode(hb, args, log_path, cwd=out_dir)
+    errors: list[str] = []
+    if rc != 0:
+        errors.append(f"HandBrakeCLI exitcode {rc}")
+    else:
+        errors.extend(verify_output(
+            ffprobe, out_path, task.duration, settings.video_codec_family,
+            len(settings.audio_outputs), len(settings.subtitle_tracks),
+            tolerance_sec=cfg.encoding.duration_tolerance_seconds,
+            expected_chapters=settings.chapters))
+    return EncodeResult(task=task, settings=settings, out_path=out_path,
+                        log_path=log_path, ok=not errors, elapsed=elapsed,
+                        errors=errors)
+
+
+def _encode_file_one(cfg: Config, hb: str, ffprobe: str,
+                     task: EpisodeTask, local_src: Path, out_dir: Path,
+                     log_dir: Path) -> EncodeResult:
+    """Copy the source locally, encode and verify (for separate MKV/MP4 sources)."""
+    settings = make_settings(task.title, cfg.encoding, cfg.audio, cfg.subtitles)
+    out_path = out_dir / task.target.name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if out_path.exists():
+            out_path.unlink()
+    except OSError:
+        pass
+    log_path = log_dir / (task.target.stem + ".log")
+    errors: list[str] = []
+    elapsed = 0.0
+    src = task.source_path
+    if src is None:
+        return EncodeResult(task, settings, out_path, log_path, False, 0.0,
+                            ["source file unknown"], local_src)
+    try:
+        atomic_copy(src, local_src)
+    except Exception as exc:  # noqa: BLE001
+        return EncodeResult(task, settings, out_path, log_path, False, 0.0,
+                            [f"local copy failed: {exc}"], local_src)
+    args = build_encode_args(
+        hb, local_src, int(task.title.get("Index", 1)), out_path, settings,
+        cfg.encoding, srt_codeset=cfg.subtitles.srt_codeset)
+    rc, elapsed = run_encode(hb, args, log_path, cwd=out_dir)
+    if rc != 0:
+        errors.append(f"HandBrakeCLI exitcode {rc}")
+    else:
+        errors.extend(verify_output(
+            ffprobe, out_path, task.duration, settings.video_codec_family,
+            len(settings.audio_outputs), len(settings.subtitle_tracks),
+            tolerance_sec=cfg.encoding.duration_tolerance_seconds,
+            expected_chapters=settings.chapters))
+    return EncodeResult(task, settings, out_path, log_path, not errors, elapsed,
+                        errors, local_src)
+
+
+def _fmt_time(sec: float) -> str:
+    sec = int(round(sec))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+def describe_task(task: EpisodeTask, settings: EncodeSettings) -> list[str]:
+    ep = f"S{task.season:02d}E{task.ep_start:02d}"
+    if task.ep_end > task.ep_start:
+        ep += f"-E{task.ep_end:02d}"
+    action = "ALREADY EXISTS (skip)" if task.action == "skip_existing" else "ENCODE"
+    lines = [
+        f"  [{action}] {ep}  T{task.title.get('Index')} ({_fmt_time(task.duration)})"
+        f"  ->  {task.target}",
+        f"      video: {settings.encoder} RF {settings.quality:g}"
+        f" preset {settings.preset} ({settings.resolution_class})",
+    ]
+    aud_parts = [
+        f"#{a.input_track} {a.encoder} {a.bitrate}k {a.mixdown} '{a.name}'"
+        for a in settings.audio_outputs
+    ]
+    subs = settings.subtitle_tracks
+    lines.append("      audio: " + " | ".join(aud_parts))
+    lines.append(f"      subtitles: {len(subs)} track(s)"
+                 + (f" {subs}" if subs else "")
+                 + f"; chapters: {settings.chapters}")
+    if task.source_path is not None:
+        lines.append(f"      source: {task.source_path.name}")
+    if task.old_path is not None:
+        lines.append(f"      replaces: {task.old_path.name}"
+                     + (f"  (backup -> {task.backup_path})" if task.backup_path else ""))
+    return lines
+
+
+def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
+               hb: str, ffprobe: str, state: StateStore,
+               log=print, max_discs: int | None = None,
+               progress: ProgressCB = None,
+               should_stop: StopCB = None) -> bool:
+    def emit(**kw) -> None:
+        if progress is not None:
+            try:
+                progress(kw)
+            except Exception:  # noqa: BLE001
+                pass
+
+    show_dir = cfg.paths.series_dest / scfg.show
+    backup_show_root = cfg.paths.backup_dir / "Series" / scfg.show
+    dest_index = scan_dest_show(show_dir)
+    if not dest_index.season_max:
+        log(f"ERROR: no existing episodes found in {show_dir}")
+        return False
+    cumulative = build_cumulative(dest_index.season_max)
+    log(f"Show '{scfg.show}': found {len(cumulative)} episodes in Plex "
+        f"({len(dest_index.season_dirs)} season(s)).")
+    try:
+        discs = discover_discs(cfg, scfg, max_discs=max_discs)
+    except PlanningError as exc:
+        log(f"ERROR while discovering discs: {exc}")
+        return False
+    if not discs:
+        log("ERROR: no disc folders found.")
+        return False
+    emit(event="job_start", total_episodes=len(cumulative), discs=len(discs),
+         show=scfg.show, mode="dry_run" if dry_run else "run")
+    if dry_run:
+        log(f"--- DRY-RUN: {len(discs)} disc(s), nothing will be encoded or changed ---")
+    else:
+        log(f"--- RUN: {len(discs)} disc(s), {len(cumulative)} episodes in total ---")
+
+    failures = 0
+    success = 0
+    skipped = 0
+    all_ok = True
+    stopped = False
+
+    if dry_run:
+        for disc in discs:
+            log(f"\nDisc {disc.label}  ({disc.source.name}, bereik {disc.start}-{disc.end})")
+            try:
+                scan_log = (cfg.paths.log_dir / _safe(scfg.show) / "_dryrun"
+                            / f"{_safe(disc.label)}.scan.log")
+                titles, _ = scan_titles(hb, disc.source, log_path=scan_log)
+                tasks = plan_disc_tasks(disc, titles, dest_index, cumulative,
+                                        backup_show_root, scfg, show_dir)
+            except Exception as exc:  # noqa: BLE001
+                log(f"  ERROR: {exc}")
+                failures += 1
+                all_ok = False
+                continue
+            for task in tasks:
+                settings = make_settings(task.title, cfg.encoding, cfg.audio,
+                                         cfg.subtitles)
+                for line in describe_task(task, settings):
+                    log(line)
+        log(f"\nDry-run complete. Errors: {failures}")
+        emit(event="job_end", success=0, skipped=0, failures=failures,
+             stopped=False)
+        return all_ok
+
+    work_root = cfg.paths.work_dir / "work" / _safe(scfg.show)
+    copy_pool = ThreadPoolExecutor(max_workers=1)
+    copy_futures: dict[int, object] = {}
+
+    def submit_copy(i: int) -> None:
+        if i < len(discs) and i not in copy_futures:
+            d = discs[i]
+            copy_futures[i] = copy_pool.submit(atomic_copy, d.source, d.local_copy)
+
+    submit_copy(0)
+    try:
+        for i, disc in enumerate(discs):
+            if should_stop is not None and should_stop():
+                stopped = True
+                log("Stop requested; run stopped before the next disc starts.")
+                break
+            if i not in copy_futures:
+                submit_copy(i)
+            fut = copy_futures.get(i)
+            if fut is None:
+                continue
+            try:
+                fut.result()
+            except Exception as exc:  # noqa: BLE001
+                log(f"\n[ERROR] copying {disc.label} failed: {exc}")
+                state.record_failure(disc.source, 0, disc.local_copy, str(exc))
+                failures += 1
+                all_ok = False
+                submit_copy(i + 1)
+                continue
+            submit_copy(i + 1)
+            log(f"\n=== Disc {disc.label} ready on local disk "
+                f"({disc.local_copy}) ===")
+            emit(event="disc_start", label=disc.label, index=i + 1,
+                 count=len(discs))
+            scan_log = (cfg.paths.log_dir / _safe(scfg.show) / _safe(disc.label)
+                        / "scan.log")
+            try:
+                titles, _ = scan_titles(hb, disc.local_copy, log_path=scan_log)
+                tasks = plan_disc_tasks(disc, titles, dest_index, cumulative,
+                                        backup_show_root, scfg, show_dir)
+            except Exception as exc:  # noqa: BLE001
+                log(f"[ERROR] planning {disc.label}: {exc}")
+                state.record_failure(disc.local_copy, 0, disc.label, str(exc))
+                failures += 1
+                all_ok = False
+                continue
+
+            pending: list[EpisodeTask] = []
+            for task in tasks:
+                if state.is_done(task.target) and task.target.exists():
+                    log(f"  [SKIP] {task.target.name} already done according to state.")
+                    skipped += 1
+                    emit(event="episode", status="skip", target=task.target.name,
+                         label=disc.label)
+                    continue
+                if task.action == "skip_existing" or task.target.exists():
+                    log(f"  [SKIP] {task.target.name} already exists in Plex.")
+                    try:
+                        state.mark_done(disc.source, int(task.title.get("Index", 0)),
+                                        task.target, task.target.stat().st_size,
+                                        task.duration)
+                    except OSError:
+                        pass
+                    skipped += 1
+                    emit(event="episode", status="skip", target=task.target.name,
+                         label=disc.label)
+                    continue
+                pending.append(task)
+
+            if pending and should_stop is not None and should_stop():
+                stopped = True
+                log("Stop requested; run stopped before new episodes are encoded.")
+                break
+
+            disc_error = False
+            if pending:
+                out_dir = work_root / _safe(disc.label) / "out"
+                log_dir = cfg.paths.log_dir / _safe(scfg.show) / _safe(disc.label)
+                workers = max(1, min(cfg.encoding.max_parallel_encodes, len(pending)))
+                log(f"  encoding {len(pending)} episode(s) with {workers} worker(s)...")
+                results: dict[int, EncodeResult] = {}
+                with ThreadPoolExecutor(max_workers=workers) as enc_pool:
+                    fmap = {
+                        enc_pool.submit(_encode_one, cfg, hb, ffprobe, disc, task,
+                                        out_dir, log_dir): task
+                        for task in pending
+                    }
+                    for f in as_completed(fmap):
+                        task = fmap[f]
+                        try:
+                            res = f.result()
+                        except Exception as exc:  # noqa: BLE001
+                            res = EncodeResult(task, make_settings(
+                                task.title, cfg.encoding, cfg.audio, cfg.subtitles),
+                                out_dir / task.target.name,
+                                log_dir / (task.target.stem + ".log"), False,
+                                0.0, [f"unexpected error: {exc}"])
+                        results[id(task)] = res
+                        log(f"    [{'OK' if res.ok else 'FAIL'}] encoding "
+                            f"{task.target.name} ({res.elapsed:.0f}s)"
+                            + (f" - {'; '.join(res.errors)}" if res.errors else ""))
+
+                for task in pending:
+                    res = results[id(task)]
+                    if not res.ok:
+                        log(f"  [FAIL] {task.target.name}: {'; '.join(res.errors)}")
+                        state.record_failure(disc.local_copy,
+                                             int(task.title.get("Index", 0)),
+                                             task.target, "; ".join(res.errors))
+                        failures += 1
+                        disc_error = True
+                        all_ok = False
+                        emit(event="episode", status="fail", target=task.target.name,
+                             label=disc.label)
+                        continue
+                    try:
+                        if task.old_path is not None and task.old_path.exists():
+                            if task.backup_path is not None:
+                                atomic_copy(task.old_path, task.backup_path)
+                                verify_size(task.backup_path,
+                                            task.old_path.stat().st_size)
+                        local_size = res.out_path.stat().st_size
+                        atomic_copy(res.out_path, task.target)
+                        verify_size(task.target, local_size)
+                        remote_errors = verify_output(
+                            ffprobe, task.target, task.duration,
+                            res.settings.video_codec_family,
+                            len(res.settings.audio_outputs),
+                            len(res.settings.subtitle_tracks),
+                            tolerance_sec=cfg.encoding.duration_tolerance_seconds,
+                            expected_chapters=res.settings.chapters)
+                        if remote_errors:
+                            raise RuntimeError("remote verificatie: "
+                                               + "; ".join(remote_errors))
+                        if task.old_path is not None and task.old_path.exists():
+                            task.old_path.unlink()
+                        state.mark_done(disc.source,
+                                        int(task.title.get("Index", 0)),
+                                        task.target,
+                                        task.target.stat().st_size, task.duration)
+                        try:
+                            res.out_path.unlink()
+                        except OSError:
+                            pass
+                        success += 1
+                        log(f"  [OK] {task.target.name} placed "
+                            f"({local_size / (1024 * 1024):.1f} MB, "
+                            f"encode {res.elapsed:.0f}s)"
+                            + (f"; old file backed up: {task.backup_path}"
+                               if task.backup_path else ""))
+                        emit(event="episode", status="ok", target=task.target.name,
+                             label=disc.label)
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"  [FAIL] processing {task.target.name}: {exc}")
+                        state.record_failure(disc.local_copy,
+                                             int(task.title.get("Index", 0)),
+                                             task.target, str(exc))
+                        failures += 1
+                        disc_error = True
+                        all_ok = False
+                        emit(event="episode", status="fail", target=task.target.name,
+                             label=disc.label)
+
+            if not disc_error:
+                try:
+                    if disc.local_copy.exists():
+                        disc.local_copy.unlink()
+                except OSError as exc:
+                    log(f"  (warning: local ISO not removed: {exc})")
+                log(f"=== Disc {disc.label} finished ===")
+            else:
+                log(f"=== Disc {disc.label} finished with errors; local ISO kept ===")
+            emit(event="disc_done", label=disc.label, ok=not disc_error)
+    finally:
+        copy_pool.shutdown(wait=True)
+
+    log(f"\nSummary: {success} placed, {skipped} skipped, "
+        f"{failures} error(s)." + (" (stopped on request)" if stopped else ""))
+    emit(event="job_end", success=success, skipped=skipped, failures=failures,
+         stopped=stopped)
+    return all_ok and not stopped
+
+
+# ---------------------------------------------------------------------------
+# Separate files per disc folder (strategy = 'files_cumulative')
+# ---------------------------------------------------------------------------
+
+def _discover_file_discs(cfg: Config, scfg: SeriesConfig,
+                         max_discs: int | None = None) -> list[dict]:
+    src_dir = cfg.paths.source_root / scfg.source_folder
+    if not src_dir.exists():
+        raise PlanningError(f"Source folder does not exist: {src_dir}")
+    discs: list[dict] = []
+    for d in sorted(src_dir.iterdir(), key=lambda x: _natkey(x.name)):
+        if not d.is_dir():
+            continue
+        m = DISC_RE.search(d.name)
+        if not m:
+            continue
+        if any(lbl and lbl in d.name.lower() for lbl in scfg.skip_disc_labels):
+            continue
+        num, start, end = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        files = sorted(
+            [p for p in d.iterdir() if p.is_file() and p.suffix.lower() in FILE_EXTS],
+            key=lambda p: _natkey(p.name))
+        if not files:
+            raise PlanningError(f"Disc folder '{d}' contains no video files.")
+        discs.append({"number": num, "folder": d, "label": d.name,
+                      "start": start, "end": end, "files": files})
+    discs.sort(key=lambda x: x["number"])
+    if max_discs is not None:
+        discs = discs[:max_discs]
+    return discs
+
+
+def _cumulative_for(cfg: Config, scfg: SeriesConfig,
+                    show_dir: Path) -> list[tuple[int, int]]:
+    if scfg.season_lengths:
+        out: list[tuple[int, int]] = []
+        for season, length in enumerate(scfg.season_lengths, start=1):
+            for ep in range(1, length + 1):
+                out.append((season, ep))
+        return out
+    idx = scan_dest_show(show_dir)
+    return build_cumulative(idx.season_max)
+
+
+def _plan_files_disc(disc: dict, hb: str, ffprobe: str,
+                     cumulative: list[tuple[int, int]], scfg: SeriesConfig,
+                     show_dir: Path, log_dir: Path) -> list[EpisodeTask]:
+    """Scan separate files, filter out play-all/extras and map them to episodes."""
+    min_s = scfg.min_episode_minutes * 60.0
+    max_s = scfg.max_episode_minutes * 60.0
+    candidates: list[tuple[Path, dict, float]] = []
+    for p in disc["files"]:
+        try:
+            info = ffprobe_json(ffprobe, p)
+            dur = float((info.get("format") or {}).get("duration") or 0)
+        except Exception:  # noqa: BLE001
+            dur = 0.0
+        if dur < min_s or dur > max_s:
+            continue
+        scan_log = log_dir / f"{_safe(p.stem)}.scan.log"
+        titles, _ = scan_titles(hb, p, log_path=scan_log)
+        if not titles:
+            continue
+        title = titles[0]
+        hb_dur = duration_seconds(title)
+        if hb_dur < min_s or hb_dur > max_s:
+            continue
+        candidates.append((p, title, hb_dur))
+    expected = disc["end"] - disc["start"] + 1
+    if len(candidates) != expected:
+        raise PlanningError(
+            f"Disc {disc['label']}: found {len(candidates)} episode files "
+            f"({', '.join(c[0].name for c in candidates)}), expected {expected}.")
+    tasks: list[EpisodeTask] = []
+    for offset, (path, title, dur) in enumerate(candidates):
+        cum = disc["start"] - 1 + offset
+        if cum >= len(cumulative):
+            raise PlanningError(f"Disc {disc['label']}: range falls outside the episode list.")
+        season, ep = cumulative[cum]
+        season_dir = show_dir / f"Season {season:02d}"
+        target = season_dir / f"{scfg.show} - S{season:02d}E{ep:02d}.mkv"
+        action = "skip_existing" if target.exists() else "encode"
+        tasks.append(EpisodeTask(title=title, duration=dur, season=season,
+                                 ep_start=ep, ep_end=ep, target=target,
+                                 old_path=None, backup_path=None,
+                                 action=action, source_path=path))
+    return tasks
+
+
+def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
+                     hb: str, ffprobe: str, state: StateStore,
+                     log=print, max_discs: int | None = None,
+                     progress: ProgressCB = None,
+                     should_stop: StopCB = None) -> bool:
+    def emit(**kw) -> None:
+        if progress is not None:
+            try:
+                progress(kw)
+            except Exception:  # noqa: BLE001
+                pass
+
+    show_dir = cfg.paths.series_dest / scfg.show
+    cumulative = _cumulative_for(cfg, scfg, show_dir)
+    if not cumulative:
+        log(f"ERROR: no episode layout known for {scfg.show}.")
+        return False
+    try:
+        discs = _discover_file_discs(cfg, scfg, max_discs=max_discs)
+    except PlanningError as exc:
+        log(f"ERROR while discovering discs: {exc}")
+        return False
+    if not discs:
+        log("ERROR: no disc folders found.")
+        return False
+    log(f"Show '{scfg.show}': {len(cumulative)} episodes expected, "
+        f"{len(discs)} disc folder(s) found.")
+    emit(event="job_start", total_episodes=len(cumulative), discs=len(discs),
+         show=scfg.show, mode="dry_run" if dry_run else "run")
+    log(("--- DRY-RUN ---" if dry_run else
+         f"--- RUN: {len(discs)} disc(s), {len(cumulative)} episodes in total ---"))
+
+    failures = 0
+    success = 0
+    skipped = 0
+    all_ok = True
+    stopped = False
+    work_root = cfg.paths.work_dir / "work" / _safe(scfg.show)
+
+    if dry_run:
+        for disc in discs:
+            log(f"\nDisc {disc['label']}  (range {disc['start']}-{disc['end']})")
+            try:
+                log_dir = (cfg.paths.log_dir / _safe(scfg.show) / "_dryrun"
+                           / _safe(disc["label"]))
+                tasks = _plan_files_disc(disc, hb, ffprobe, cumulative, scfg,
+                                         show_dir, log_dir)
+            except Exception as exc:  # noqa: BLE001
+                log(f"  ERROR: {exc}")
+                failures += 1
+                all_ok = False
+                continue
+            for task in tasks:
+                settings = make_settings(task.title, cfg.encoding, cfg.audio,
+                                         cfg.subtitles)
+                for line in describe_task(task, settings):
+                    log(line)
+        log(f"\nDry-run complete. Errors: {failures}")
+        emit(event="job_end", success=0, skipped=0, failures=failures,
+             stopped=False)
+        return all_ok
+
+    for i, disc in enumerate(discs):
+        if should_stop is not None and should_stop():
+            stopped = True
+            log("Stop requested; run stopped before the next disc starts.")
+            break
+        log(f"\n=== Disc {disc['label']} ===")
+        emit(event="disc_start", label=disc["label"], index=i + 1,
+             count=len(discs))
+        log_dir = cfg.paths.log_dir / _safe(scfg.show) / _safe(disc["label"])
+        try:
+            tasks = _plan_files_disc(disc, hb, ffprobe, cumulative, scfg,
+                                     show_dir, log_dir)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[ERROR] planning {disc['label']}: {exc}")
+            state.record_failure(disc["folder"], 0, disc["label"], str(exc))
+            failures += 1
+            all_ok = False
+            continue
+
+        pending: list[EpisodeTask] = []
+        for task in tasks:
+            if state.is_done(task.target) and task.target.exists():
+                log(f"  [SKIP] {task.target.name} already done according to state.")
+                skipped += 1
+                emit(event="episode", status="skip", target=task.target.name,
+                     label=disc["label"])
+                continue
+            if task.action == "skip_existing" or task.target.exists():
+                log(f"  [SKIP] {task.target.name} already exists in Plex.")
+                try:
+                    state.mark_done(task.source_path or disc["folder"],
+                                    int(task.title.get("Index", 1)), task.target,
+                                    task.target.stat().st_size, task.duration)
+                except OSError:
+                    pass
+                skipped += 1
+                emit(event="episode", status="skip", target=task.target.name,
+                     label=disc["label"])
+                continue
+            pending.append(task)
+
+        if pending and should_stop is not None and should_stop():
+            stopped = True
+            log("Stop requested; run stopped before new episodes are encoded.")
+            break
+
+        disc_error = False
+        if pending:
+            out_dir = work_root / _safe(disc["label"]) / "out"
+            src_dir = work_root / _safe(disc["label"]) / "src"
+            workers = max(1, min(cfg.encoding.max_parallel_encodes, len(pending)))
+            log(f"  encoding {len(pending)} episode(s) with {workers} worker(s)...")
+            results: dict[int, EncodeResult] = {}
+            with ThreadPoolExecutor(max_workers=workers) as enc_pool:
+                fmap = {}
+                for task in pending:
+                    local_src = src_dir / task.source_path.name  # type: ignore[union-attr]
+                    fmap[enc_pool.submit(
+                        _encode_file_one, cfg, hb, ffprobe, task, local_src,
+                        out_dir, log_dir)] = task
+                for f in as_completed(fmap):
+                    task = fmap[f]
+                    try:
+                        res = f.result()
+                    except Exception as exc:  # noqa: BLE001
+                        res = EncodeResult(task, make_settings(
+                            task.title, cfg.encoding, cfg.audio, cfg.subtitles),
+                            out_dir / task.target.name,
+                            log_dir / (task.target.stem + ".log"), False,
+                            0.0, [f"unexpected error: {exc}"])
+                    results[id(task)] = res
+                    log(f"    [{'OK' if res.ok else 'FAIL'}] encoding "
+                        f"{task.target.name} ({res.elapsed:.0f}s)"
+                        + (f" - {'; '.join(res.errors)}" if res.errors else ""))
+
+            for task in pending:
+                res = results[id(task)]
+                if not res.ok:
+                    log(f"  [FAIL] {task.target.name}: {'; '.join(res.errors)}")
+                    state.record_failure(task.source_path or disc["folder"],
+                                         int(task.title.get("Index", 1)),
+                                         task.target, "; ".join(res.errors))
+                    failures += 1
+                    disc_error = True
+                    all_ok = False
+                    emit(event="episode", status="fail", target=task.target.name,
+                         label=disc["label"])
+                    continue
+                try:
+                    local_size = res.out_path.stat().st_size
+                    atomic_copy(res.out_path, task.target)
+                    verify_size(task.target, local_size)
+                    remote_errors = verify_output(
+                        ffprobe, task.target, task.duration,
+                        res.settings.video_codec_family,
+                        len(res.settings.audio_outputs),
+                        len(res.settings.subtitle_tracks),
+                        tolerance_sec=cfg.encoding.duration_tolerance_seconds,
+                        expected_chapters=res.settings.chapters)
+                    if remote_errors:
+                        raise RuntimeError("remote verificatie: "
+                                           + "; ".join(remote_errors))
+                    state.mark_done(task.source_path or disc["folder"],
+                                    int(task.title.get("Index", 1)), task.target,
+                                    task.target.stat().st_size, task.duration)
+                    for p in (res.out_path, res.local_src):
+                        try:
+                            if p is not None and p.exists():
+                                p.unlink()
+                        except OSError:
+                            pass
+                    success += 1
+                    log(f"  [OK] {task.target.name} placed "
+                        f"({local_size / (1024 * 1024):.1f} MB, "
+                        f"encode {res.elapsed:.0f}s)")
+                    emit(event="episode", status="ok", target=task.target.name,
+                         label=disc["label"])
+                except Exception as exc:  # noqa: BLE001
+                    log(f"  [FAIL] processing {task.target.name}: {exc}")
+                    state.record_failure(task.source_path or disc["folder"],
+                                         int(task.title.get("Index", 1)),
+                                         task.target, str(exc))
+                    failures += 1
+                    disc_error = True
+                    all_ok = False
+                    emit(event="episode", status="fail", target=task.target.name,
+                         label=disc["label"])
+        log(f"=== Disc {disc['label']} {'finished' if not disc_error else 'finished with errors'} ===")
+        emit(event="disc_done", label=disc["label"], ok=not disc_error)
+
+    log(f"\nSummary: {success} placed, {skipped} skipped, "
+        f"{failures} error(s)." + (" (stopped on request)" if stopped else ""))
+    emit(event="job_end", success=success, skipped=skipped, failures=failures,
+         stopped=stopped)
+    return all_ok and not stopped
+
+
+def run_job(cfg: Config, scfg: SeriesConfig, **kwargs) -> bool:
+    if scfg.strategy == "files_cumulative":
+        return run_files_series(cfg, scfg, **kwargs)
+    return run_series(cfg, scfg, **kwargs)

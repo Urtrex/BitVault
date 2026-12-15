@@ -1,0 +1,82 @@
+# Media Organizer configuration
+# Copy this file to config.toml and edit the values for your setup.
+# Tip: use single quotes (') around Windows/UNC paths so backslashes are not escaped.
+
+[paths]
+# Folder containing your original media (read-only for the tool).
+source_root = '\\NAS\Media Sources'
+# Plex library folders (where the finished MKV files are placed).
+movies_dest = '\\NAS\Plex\Media\Movies'
+series_dest = '\\NAS\Plex\Media\Series'
+docs_dest = '\\NAS\Plex\Media\Documentaries'
+# Local fast disk used for temporary copies and encoded files.
+work_dir = 'D:\MediaWork'
+# Old Plex files are copied here before they are replaced.
+backup_dir = 'D:\MediaWork\backup'
+state_db = 'state.db'
+log_dir = 'logs'
+
+[tools]
+# Tool names (looked up in PATH / WinGet folder) or full paths to the .exe files.
+handbrakecli = 'HandBrakeCLI.exe'
+ffprobe = 'ffprobe.exe'
+
+[encoding]
+# Encoder preference order: the first available encoder is used.
+encoders = ['nvenc_h265_10bit', 'x265_10bit']
+preset_nvenc = 'slow'
+preset_x265 = 'medium'
+# Quality (HandBrake RF: lower = better quality / larger file) per resolution.
+quality = { sd = 22.0, hd720 = 22.0, hd1080 = 21.0, uhd4k = 23.0 }
+decomb = true
+container = 'av_mkv'
+# Number of episodes encoded in parallel per disc.
+max_parallel_encodes = 2
+# Allowed duration difference (seconds) when verifying an output file.
+duration_tolerance_seconds = 3.0
+
+[audio]
+# Keep every language; supported codecs are passed through bit-for-bit.
+passthrough_codecs = ['truehd', 'eac3', 'ac3', 'dts', 'dtshd', 'flac', 'alac', 'aac', 'opus', 'vorbis', 'mp3', 'mp2']
+# Add an extra AAC stereo track for surround (5.1/7.1) sources.
+add_stereo_aac = true
+stereo_bitrate = 192
+surround_codec = 'ac3'
+surround_bitrate = 640
+stereo_codec = 'av_aac'
+stereo_fallback_bitrate = 192
+mono_bitrate = 128
+
+[subtitles]
+keep_all_embedded = true
+include_external_subs = true
+srt_codeset = 'UTF-8'
+
+[movies]
+# Source folders that should NOT be offered as movies (personal projects,
+# TV show sources that are not configured yet, etc.).
+ignore_source_folders = []
+
+# --- TV show mapping ---
+# One table per source folder. The table name must match the folder name in source_root.
+
+# Example 1: TV show stored as ISO images in disc folders (e.g. "Disk 1 (1-6)").
+[series."My Show (Discs)"]
+show = 'My Show'
+strategy = 'disc_cumulative'
+min_episode_minutes = 15
+max_episode_minutes = 60
+skip_disc_labels = ['Bonus']
+backup_existing = true
+prefer_surround_audio = true
+
+# Example 2: TV show stored as separate video files per disc folder (not in Plex yet).
+[series."Another Show"]
+show = 'Another Show (2009)'
+strategy = 'files_cumulative'
+min_episode_minutes = 15
+max_episode_minutes = 60
+skip_disc_labels = []
+backup_existing = false
+prefer_surround_audio = false
+season_lengths = [10]
