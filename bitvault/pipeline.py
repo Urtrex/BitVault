@@ -19,7 +19,7 @@ from .series import (
     build_cumulative, discover_discs, plan_disc_tasks, scan_dest_show,
 )
 from .state import StateStore
-from .transfer import atomic_copy, verify_size
+from .transfer import atomic_copy, permanent_delete, verify_size
 
 ProgressCB = Callable[[dict], None] | None
 StopCB = Callable[[], bool] | None
@@ -241,6 +241,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
             except Exception as exc:  # noqa: BLE001
                 log(f"\n[ERROR] copying {disc.label} failed: {exc}")
                 state.record_failure(disc.source, 0, disc.local_copy, str(exc))
+                permanent_delete(disc.local_copy.parent)
                 failures += 1
                 all_ok = False
                 submit_copy(i + 1)
@@ -259,6 +260,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
             except Exception as exc:  # noqa: BLE001
                 log(f"[ERROR] planning {disc.label}: {exc}")
                 state.record_failure(disc.local_copy, 0, disc.label, str(exc))
+                permanent_delete(disc.local_copy.parent)
                 failures += 1
                 all_ok = False
                 continue
@@ -348,7 +350,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                             tolerance_sec=cfg.encoding.duration_tolerance_seconds,
                             expected_chapters=res.settings.chapters)
                         if remote_errors:
-                            raise RuntimeError("remote verificatie: "
+                            raise RuntimeError("remote verification: "
                                                + "; ".join(remote_errors))
                         if task.old_path is not None and task.old_path.exists():
                             task.old_path.unlink()
@@ -379,18 +381,23 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                         emit(event="episode", status="fail", target=task.target.name,
                              label=disc.label)
 
+            freed = permanent_delete(work_root / _safe(disc.label))
+            if freed:
+                log(f"  temporary copies permanently deleted ({freed / (1024 * 1024):.1f} MB).")
             if not disc_error:
-                try:
-                    if disc.local_copy.exists():
-                        disc.local_copy.unlink()
-                except OSError as exc:
-                    log(f"  (warning: local ISO not removed: {exc})")
                 log(f"=== Disc {disc.label} finished ===")
             else:
-                log(f"=== Disc {disc.label} finished with errors; local ISO kept ===")
+                log(f"=== Disc {disc.label} finished with errors ===")
             emit(event="disc_done", label=disc.label, ok=not disc_error)
     finally:
         copy_pool.shutdown(wait=True)
+        permanent_delete(work_root)
+
+    if all_ok and not stopped and cfg.delete_backups_on_success:
+        freed = permanent_delete(backup_show_root)
+        if freed:
+            log(f"Backups permanently deleted after successful job "
+                f"({freed / (1024 * 1024):.1f} MB freed).")
 
     log(f"\nSummary: {success} placed, {skipped} skipped, "
         f"{failures} error(s)." + (" (stopped on request)" if stopped else ""))
@@ -565,6 +572,7 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
         except Exception as exc:  # noqa: BLE001
             log(f"[ERROR] planning {disc['label']}: {exc}")
             state.record_failure(disc["folder"], 0, disc["label"], str(exc))
+            permanent_delete(work_root / _safe(disc["label"]))
             failures += 1
             all_ok = False
             continue
@@ -650,7 +658,7 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                         tolerance_sec=cfg.encoding.duration_tolerance_seconds,
                         expected_chapters=res.settings.chapters)
                     if remote_errors:
-                        raise RuntimeError("remote verificatie: "
+                        raise RuntimeError("remote verification: "
                                            + "; ".join(remote_errors))
                     state.mark_done(task.source_path or disc["folder"],
                                     int(task.title.get("Index", 1)), task.target,
@@ -677,9 +685,13 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                     all_ok = False
                     emit(event="episode", status="fail", target=task.target.name,
                          label=disc["label"])
+        freed = permanent_delete(work_root / _safe(disc["label"]))
+        if freed:
+            log(f"  temporary copies permanently deleted ({freed / (1024 * 1024):.1f} MB).")
         log(f"=== Disc {disc['label']} {'finished' if not disc_error else 'finished with errors'} ===")
         emit(event="disc_done", label=disc["label"], ok=not disc_error)
 
+    permanent_delete(work_root)
     log(f"\nSummary: {success} placed, {skipped} skipped, "
         f"{failures} error(s)." + (" (stopped on request)" if stopped else ""))
     emit(event="job_end", success=success, skipped=skipped, failures=failures,

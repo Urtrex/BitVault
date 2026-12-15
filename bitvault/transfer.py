@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -64,3 +65,23 @@ def verify_size(path: Path, expected: int) -> None:
     size = path.stat().st_size
     if size != expected:
         raise TransferError(f"Size mismatch: {path} ({size} != {expected})")
+
+
+def permanent_delete(path: str | Path) -> int:
+    """Permanently delete a file or folder (bypasses the Windows Recycle Bin).
+
+    Returns the number of bytes removed. Missing paths are ignored.
+    """
+    p = Path(path)
+    if not p.exists():
+        return 0
+    try:
+        if p.is_dir():
+            freed = sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+            shutil.rmtree(p)
+            return freed
+        size = p.stat().st_size
+        p.unlink()
+        return size
+    except OSError:
+        return 0

@@ -176,6 +176,14 @@ See `config.example.toml` for a fully commented example.
 - `keep_all_embedded`: keep all embedded subtitle tracks
 - `include_external_subs`, `srt_codeset`
 
+### `[safety]`
+- `delete_backups_on_success` (default `true`): temporary local copies (ISO
+  copies, encoded temp files, `.part` files) are **always permanently deleted**
+  after each disc/task — they bypass the Windows Recycle Bin. Old Plex files
+  are backed up while a job runs, and after a fully successful job those backup
+  copies are also permanently deleted to free disk space. Set this to `false`
+  if you want to keep the backups.
+
 ### `[movies]`
 `ignore_source_folders`: source folders that should not be offered as movies
 (personal projects, TV show sources that are not configured yet, etc.).
@@ -354,8 +362,11 @@ actually used from it**, so readers can see where ideas came from.
 - Always try **Preview only (dry-run)** first, especially with a new
   configuration.
 - The source share is never modified.
-- Replaced Plex files are backed up to `backup_dir` first; keep enough free
-  space there if you convert large libraries.
+- Replaced Plex files are backed up to `backup_dir` while the job runs. After a
+  fully successful job the backup copies and all temporary working copies are
+  permanently deleted (not moved to the Recycle Bin), so no disk space is left
+  behind. Set `delete_backups_on_success = false` in `[safety]` if you prefer
+  to keep the backups.
 - Do not run two jobs that process the same episodes/movies at the same time.
 - This is an independent community project and is not affiliated with HandBrake
   or Plex.

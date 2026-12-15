@@ -52,6 +52,14 @@ keep_all_embedded = true
 include_external_subs = true
 srt_codeset = 'UTF-8'
 
+[safety]
+# Temporary local copies (ISO copies, encoded temp files, .part files) are
+# always permanently deleted after every disc/task (bypasses the Windows
+# Recycle Bin). Old Plex files are backed up while a job runs; when a job
+# succeeds these backup copies are also permanently deleted by default to
+# avoid filling the disk. Set this to false if you want to keep the backups.
+delete_backups_on_success = true
+
 [movies]
 # Source folders that should NOT be offered as movies (personal projects,
 # TV show sources that are not configured yet, etc.).

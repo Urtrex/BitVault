@@ -15,7 +15,7 @@ from .handbrake import run_encode
 from .hbscan import scan_titles
 from .probe import verify_output
 from .state import StateStore
-from .transfer import atomic_copy, verify_size
+from .transfer import atomic_copy, permanent_delete, verify_size
 
 ProgressCB = Callable[[dict], None] | None
 StopCB = Callable[[], bool] | None
@@ -348,14 +348,14 @@ def run_movie_entry(cfg: Config, entry_id: str, *, dry_run: bool,
             f"preset {settings.preset})...")
         rc, elapsed = run_encode(hb, args, log_path, cwd=out_dir)
         if rc != 0:
-            raise RuntimeError(f"HandBrakeCLI exitcode {rc} (zie {log_path})")
+            raise RuntimeError(f"HandBrakeCLI exit code {rc} (see {log_path})")
         errors = verify_output(
             ffprobe, out_path, dur, settings.video_codec_family,
             len(settings.audio_outputs), len(settings.subtitle_tracks),
             tolerance_sec=cfg.encoding.duration_tolerance_seconds,
             expected_chapters=settings.chapters)
         if errors:
-            raise RuntimeError("lokale verificatie: " + "; ".join(errors))
+            raise RuntimeError("local verification: " + "; ".join(errors))
         if target.old_path is not None and target.old_path.exists() and target.backup_path:
             atomic_copy(target.old_path, target.backup_path)
             verify_size(target.backup_path, target.old_path.stat().st_size)
@@ -368,17 +368,16 @@ def run_movie_entry(cfg: Config, entry_id: str, *, dry_run: bool,
             tolerance_sec=cfg.encoding.duration_tolerance_seconds,
             expected_chapters=settings.chapters)
         if remote_errors:
-            raise RuntimeError("remote verificatie: " + "; ".join(remote_errors))
+            raise RuntimeError("remote verification: " + "; ".join(remote_errors))
         if target.old_path is not None and target.old_path.exists():
             target.old_path.unlink()
         state.mark_done(entry.source, title_idx, target.target_path,
                         target.target_path.stat().st_size, dur)
-        for p in (out_path, local_src):
-            try:
-                if p is not None and p.exists():
-                    p.unlink()
-            except OSError:
-                pass
+        permanent_delete(work_dir)
+        if cfg.delete_backups_on_success and target.backup_path is not None:
+            freed = permanent_delete(target.backup_path.parent)
+            if freed:
+                log(f"  backup permanently deleted ({freed / (1024 * 1024):.1f} MB freed).")
         log(f"  [OK] {target.target_path.name} placed "
             f"({local_size / (1024 * 1024):.1f} MB, encode {elapsed:.0f}s)"
             + (f"; old file backed up: {target.backup_path}"
@@ -390,6 +389,7 @@ def run_movie_entry(cfg: Config, entry_id: str, *, dry_run: bool,
     except Exception as exc:  # noqa: BLE001
         log(f"  [FAIL] {exc}")
         state.record_failure(entry.source, title_idx, target.target_path, str(exc))
+        permanent_delete(work_dir)
         emit(event="episode", status="fail", target=target.target_path.name,
              label=entry.display)
         emit(event="job_end", success=0, skipped=0, failures=1, stopped=False)

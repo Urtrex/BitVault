@@ -80,6 +80,7 @@ class Config:
     subtitles: SubtitlesConfig
     series: dict[str, SeriesConfig]
     ignore_source_folders: list[str] = field(default_factory=list)
+    delete_backups_on_success: bool = True
 
 
 def _p(value: Any) -> Path:
@@ -166,6 +167,9 @@ def load_config(path: str | Path) -> Config:
 
     ignore_folders = [str(x) for x in raw.get("movies", {}).get(
         "ignore_source_folders", [])]
+    safety = raw.get("safety", {})
+    delete_backups = bool(safety.get("delete_backups_on_success", True))
     return Config(base_dir=base, paths=paths, tools=tools, encoding=encoding,
                   audio=audio, subtitles=subtitles, series=series,
-                  ignore_source_folders=ignore_folders)
+                  ignore_source_folders=ignore_folders,
+                  delete_backups_on_success=delete_backups)
