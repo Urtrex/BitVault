@@ -277,6 +277,8 @@ class BitVaultGUI:
                      values=[MODE_RUN, MODE_DRY]).pack(side="left", padx=(6, 10))
         ttk.Button(row3, text="Add to queue", style="Accent.TButton",
                    command=self._add_selected_result).pack(side="left")
+        ttk.Button(row3, text="Start all shows", command=self._start_all_shows).pack(
+            side="left", padx=(8, 0))
 
         # --- Queue ---
         q_frame = ttk.LabelFrame(left, text="2 · Queue", padding=10)
@@ -708,6 +710,40 @@ class BitVaultGUI:
         self._refresh_tree()
         self._append_log(f"Added to queue: {res['type']} '{res['show']}' "
                          f"[{res['source']}] — {'dry-run' if mode == 'dry-run' else 'run'}")
+
+    def _start_all_shows(self) -> None:
+        """Queue every configured TV show (if not already queued) and start the queue."""
+        if self.cfg is None:
+            messagebox.showerror("Configuration", self.cfg_error or "No configuration")
+            return
+        if self.running:
+            return
+        mode = "dry-run" if self.mode_var.get().startswith("Preview") else "run"
+        added = 0
+        skipped = 0
+        for key, scfg in self.cfg.series.items():
+            already = any(
+                it.get("kind") == "series" and it.get("key") == key
+                and it.get("status") in ("waiting", "running")
+                for it in self.items)
+            if already:
+                skipped += 1
+                continue
+            item = {
+                "id": uuid.uuid4().hex, "kind": "series", "key": key,
+                "mode": mode, "status": "waiting", "processed": 0, "total": None,
+                "action": "", "source": key, "show": scfg.show,
+            }
+            self.items.append(item)
+            added += 1
+        self._save_queue()
+        self._refresh_tree()
+        self._append_log(f"Start all shows: queued {added} show(s), skipped {skipped} already queued "
+                         f"({'dry-run' if mode == 'dry-run' else 'run'}).")
+        if any(it.get("status") == "waiting" for it in self.items):
+            self._start_queue()
+        else:
+            messagebox.showinfo("Start all shows", "All configured shows are already queued or done.")
 
     # ------------------------------------------------------- metadata lookup
     def _start_metadata_lookup(self, res: dict) -> None:

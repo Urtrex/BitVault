@@ -164,6 +164,9 @@ using `state.db`.
     it down. By default the action only runs when every task succeeded; if
     errors occurred or you pressed Stop, it is skipped.
   - These preferences are stored locally in `ui_settings.json`.
+- **Start all shows**: one click queues every TV show configured under `[series]`
+  in `config.toml` (skipping shows already waiting/running) and starts the queue,
+  so you can follow all of them in the queue progress and live log.
 - **Online metadata for new movies/TV shows**: unresolved movie entries and
   unconfigured TV disc sets get a lookup button flow. A confirmation dialog shows
   the metadata candidates (title, year, original title, provider, overview) so
