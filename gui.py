@@ -26,7 +26,7 @@ from bitvault.config import SeriesConfig, load_config
 from bitvault.metadata import (
     MetadataClient, MetadataError, MetadataKeyMissing, derive_season_lengths,
     load_tmdb_api_key, query_from_name, sanitize_title_for_path,
-    save_tmdb_api_key, scan_unconfigured_series,
+    save_tmdb_api_key, scan_unconfigured_series, test_tmdb_key,
 )
 from bitvault.movies import run_movie_entry, scan_movie_entries
 from bitvault.pipeline import run_job
@@ -469,12 +469,18 @@ class BitVaultGUI:
         insert_link("https://github.com/Urtrex/BitVault", "github.com/Urtrex/BitVault")
         docs.insert("end", "\n        or simply http://localhost - TMDB accepts this for personal use.\n")
         docs.insert("end", "      - Application Summary: e.g. 'Personal media library converter'.\n")
-        docs.insert("end", "   d. Copy the 'API Key (v3 auth)' or 'Read Access Token (v4 auth)'.\n")
-        docs.insert("end", "   e. Paste it below and click 'Save & continue'.\n\n")
+        docs.insert("end", "   d. Copy ONE of these two values:\n")
+        docs.insert("end", "      - 'API Key (v3 auth)' (short key), or\n")
+        docs.insert("end", "      - 'Read Access Token (v4 auth)' (longer token)\n")
+        docs.insert("end", "      You do not need both. Paste whichever you copied into the same\n")
+        docs.insert("end", "      field below. BitVault stores it in secrets.json and automatically\n")
+        docs.insert("end", "      uses the right authentication method (no separate storage needed).\n")
+        docs.insert("end", "   e. Paste it below and click 'Save & continue'. BitVault tests the\n")
+        docs.insert("end", "      key immediately with TMDB and only saves it when it works.\n\n")
         docs.insert("end", "How BitVault uses the key\n")
         docs.insert("end", "   - New movie lookups need TMDB. TV shows use TMDB when a key is set,\n")
         docs.insert("end", "     otherwise TVmaze automatically.\n")
-        docs.insert("end", "   - The key is stored only on this computer in secrets.json\n")
+        docs.insert("end", "   - The key/token is stored only on this computer in secrets.json\n")
         docs.insert("end", "     (ignored by Git; it is never committed or uploaded).\n")
         docs.insert("end", "   - Results are cached locally in metadata_cache.db for 30 days.\n")
         docs.insert("end", "   - You can also set the environment variable BITVAULT_TMDB_API_KEY.\n\n")
@@ -484,7 +490,7 @@ class BitVaultGUI:
 
         key_frame = ttk.Frame(outer, style="TFrame")
         key_frame.pack(fill="x", pady=(12, 4))
-        ttk.Label(key_frame, text="TMDB API key or read access token:",
+        ttk.Label(key_frame, text="TMDB API key (v3) or read access token (v4):",
                   style="TLabel").pack(anchor="w")
         key_var = tk.StringVar(value=existing)
         entry_row = ttk.Frame(key_frame, style="TFrame")
@@ -498,6 +504,11 @@ class BitVaultGUI:
 
         ttk.Checkbutton(entry_row, text="Show", variable=show_var,
                         command=toggle_show).pack(side="left", padx=(8, 0))
+        status_var = tk.StringVar(value="")
+        status_lbl = tk.Label(key_frame, textvariable=status_var, bg=BG, fg=MUTED,
+                              font=("Segoe UI", 9), anchor="w", justify="left",
+                              wraplength=760)
+        status_lbl.pack(fill="x", pady=(6, 0))
 
         btns = ttk.Frame(outer, style="TFrame")
         btns.pack(fill="x", pady=(10, 0))
@@ -507,15 +518,21 @@ class BitVaultGUI:
 
         def save_and_close() -> None:
             key = key_var.get().strip()
-            save_tmdb_api_key(self.cfg.metadata.secrets_file, key)
-            self.cfg.metadata.tmdb_api_key = key
-            self._metadata_prompt_dismissed = True
-            self._save_settings()
-            self._update_metadata_status()
-            result["saved"] = bool(key)
-            self._append_log("TMDB API key saved locally (secrets.json)."
-                             if key else "TMDB API key cleared.")
-            dlg.destroy()
+            if not key:
+                save_tmdb_api_key(self.cfg.metadata.secrets_file, "")
+                self.cfg.metadata.tmdb_api_key = ""
+                self._metadata_prompt_dismissed = True
+                self._save_settings()
+                self._update_metadata_status()
+                result["saved"] = False
+                self._append_log("TMDB API key cleared. TV lookups can still use TVmaze.")
+                dlg.destroy()
+                return
+            status_lbl.configure(fg=CYAN)
+            status_var.set("Testing key with TMDB...")
+            save_btn.configure(state="disabled")
+            threading.Thread(target=self._test_key_worker, args=(dlg, key),
+                             daemon=True).start()
 
         def tv_only() -> None:
             if not existing:
@@ -525,13 +542,26 @@ class BitVaultGUI:
                                  "TV lookups use TVmaze.")
             dlg.destroy()
 
+        dlg._bv_key_var = key_var
+        dlg._bv_status_var = status_var
+        dlg._bv_status_lbl = status_lbl
+        dlg._bv_result = result
         ttk.Button(btns, text="Open TMDB API settings", command=open_page).pack(side="left")
         ttk.Button(btns, text="TVmaze only (no key)", command=tv_only).pack(side="left", padx=(8, 0))
-        ttk.Button(btns, text="Save & continue", style="Accent.TButton",
-                   command=save_and_close).pack(side="right")
+        save_btn = ttk.Button(btns, text="Save & test & continue", style="Accent.TButton",
+                              command=save_and_close)
+        save_btn.pack(side="right")
+        dlg._bv_save_btn = save_btn
         dlg.protocol("WM_DELETE_WINDOW", tv_only)
         self.root.wait_window(dlg)
         return result["saved"]
+
+    def _test_key_worker(self, dlg, key: str) -> None:
+        try:
+            ok, msg = test_tmdb_key(self.cfg, key)
+        except Exception as exc:  # noqa: BLE001
+            ok, msg = False, str(exc)
+        self.ui_queue.put(("api_test_ready", dlg, key, ok, msg))
 
     # ------------------------------------------------------- search index
     def _start_index_scan(self) -> None:
@@ -1142,6 +1172,38 @@ class BitVaultGUI:
                     self._append_log(f"ERROR while scanning library: {msg[1]}")
                 elif kind == "metadata_ready":
                     self._handle_metadata_ready(msg)
+                elif kind == "api_test_ready":
+                    _, dlg, key, ok, msg_text = msg
+                    try:
+                        exists = bool(dlg.winfo_exists())
+                    except Exception:  # noqa: BLE001
+                        exists = False
+                    if not exists:
+                        continue
+                    status_var = dlg._bv_status_var
+                    status_lbl = dlg._bv_status_lbl
+                    save_btn = dlg._bv_save_btn
+                    result = dlg._bv_result
+                    if ok:
+                        status_var.set("✓ " + msg_text + " Saved locally to secrets.json.")
+                        status_lbl.configure(fg=GREEN)
+                        save_tmdb_api_key(self.cfg.metadata.secrets_file, key)
+                        self.cfg.metadata.tmdb_api_key = key
+                        self._metadata_prompt_dismissed = True
+                        self._save_settings()
+                        self._update_metadata_status()
+                        result["saved"] = True
+                        self._append_log("TMDB key tested successfully and saved locally (secrets.json).")
+                        dlg.after(900, dlg.destroy)
+                    else:
+                        status_var.set("✗ " + msg_text)
+                        status_lbl.configure(fg=RED)
+                        result["saved"] = False
+                        try:
+                            save_btn.configure(state="normal")
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self._append_log(f"TMDB key test failed: {msg_text}")
                 elif kind == "status":
                     _, item_id, status, action, total, processed = msg
                     it = next((x for x in self.items if x["id"] == item_id), None)

@@ -129,6 +129,36 @@ def query_from_name(name: str) -> tuple[str, int | None]:
     return _clean_query_with_year(name)
 
 
+def test_tmdb_key(cfg: Config, key: str) -> tuple[bool, str]:
+    """Check a TMDB API key (v3) or Read Access Token (v4) with a live request."""
+    key = (key or "").strip()
+    if not key:
+        return False, "Please enter a TMDB API Key (v3) or Read Access Token (v4)."
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    url = f"{TMDB_BASE}/configuration"
+    if key.count(".") == 2 or len(key) > 60:
+        headers["Authorization"] = f"Bearer {key}"
+    else:
+        url += "?" + urllib.parse.urlencode({"api_key": key})
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(
+                req, timeout=min(float(cfg.metadata.timeout_seconds), 15.0)) as resp:
+            json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            return False, ("TMDB rejected the key (HTTP 401). Check that you copied the "
+                           "complete API Key (v3) or Read Access Token (v4).")
+        if exc.code == 429:
+            return False, "TMDB rate limit reached (HTTP 429). Try again in a moment."
+        return False, f"TMDB returned HTTP {exc.code} {exc.reason}."
+    except urllib.error.URLError as exc:
+        return False, f"Could not reach TMDB to test the key: {exc.reason}"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"Testing the key failed: {exc}"
+    return True, "TMDB key verified successfully."
+
+
 def _score(query: str, year_hint: int | None, cand: TitleCandidate) -> float:
     nq = normalize(query)
     titles = [normalize(cand.title), normalize(cand.original_title)]

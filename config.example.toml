@@ -55,9 +55,10 @@ srt_codeset = 'UTF-8'
 [metadata]
 # Online lookups for new movies and TV shows (when you only give the title in the source folder).
 # - TV shows: TVmaze needs no account or API key and is used automatically as fallback.
-# - Movies: TMDB requires a free API key. Add it in the app via "API keys & help"
-#   (stored locally in secrets.json, ignored by Git), or set the environment variable
-#   BITVAULT_TMDB_API_KEY, or put it in your local config.toml below.
+# - Movies: TMDB requires a free API key (v3) OR Read Access Token (v4) — you only
+#   need one of the two. Add it in the app via "API keys & help"; the app tests it
+#   first and stores it locally in secrets.json (ignored by Git). Alternatively set
+#   the environment variable BITVAULT_TMDB_API_KEY or put it in your local config.toml.
 # TMDB attribution: This product uses the TMDB API but is not endorsed or certified by TMDB.
 provider = 'tmdb'
 language = 'en-US'

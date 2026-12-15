@@ -111,6 +111,13 @@ is needed. Fill in your GitHub repository URL (`https://github.com/Urtrex/BitVau
 or simply `http://localhost`; use `BitVault` as Application Name and a short
 description (e.g. "Personal media library converter") as Application Summary.
 
+TMDB gives you an **API Key (v3 auth)** and a **Read Access Token (v4 auth)**.
+You only need **one** of them: paste either value into the same field in the app.
+BitVault stores it in `secrets.json` (no separate storage needed) and chooses the
+right authentication method automatically. When you click **Save & test & continue**,
+BitVault tests the key immediately with TMDB and only saves it when it works; an
+invalid key shows an error and stays in the dialog so you can correct it.
+
 > **Tip:** try **Preview only (dry-run)** first. It shows exactly what would be
 > encoded and where it would be placed, without changing anything.
 
