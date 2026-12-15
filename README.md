@@ -20,9 +20,11 @@ HandBrake presets or Plex naming rules.
 
 - **Simple app**: type a movie or TV show name, add it to the queue and click
   **Start queue**. You can watch the live progress and log.
-- **Overnight-friendly**: optionally keep the computer awake during a long
-  run (prevent sleep) and choose an action after the queue finishes:
-  do nothing, sleep, hibernate or shut down (with a 60-second shutdown delay).
+- **Overnight-friendly**: keeps Windows awake while a job is running (both in
+  the GUI, enabled by default, and in CLI runs via `transcode.py --run`; use
+  `--allow-sleep` to disable it in the CLI) and can perform an action after the
+  queue finishes: do nothing, sleep, hibernate or shut down (with a 60-second
+  shutdown delay).
 - **Safe by default**: nothing is overwritten until the new file is encoded,
   verified and the old Plex file has been backed up.
 - **Drag-free**: all settings live in one readable `config.toml` file.
@@ -102,6 +104,9 @@ folder; you can also set full paths in `config.toml`.
 ```powershell
 # Preview for one series (no changes)
 .\.venv\Scripts\python.exe transcode.py --config config.toml --only "My Show (Discs)" --dry-run
+
+# CLI runs also prevent Windows sleep automatically. To allow sleep anyway:
+#   ... --run --allow-sleep
 
 # Actually process it
 .\.venv\Scripts\python.exe transcode.py --config config.toml --only "My Show (Discs)" --run

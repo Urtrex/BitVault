@@ -13,6 +13,7 @@ from .analyzer import build_encode_args, duration_seconds, is_commentary_title, 
 from .config import Config
 from .handbrake import run_encode
 from .hbscan import scan_titles
+from .power import AwakeGuard
 from .probe import verify_output
 from .state import StateStore
 from .transfer import atomic_copy, permanent_delete, verify_size
@@ -245,7 +246,25 @@ def _choose_main_title(titles: list[dict], main_idx: int) -> dict | None:
 def run_movie_entry(cfg: Config, entry_id: str, *, dry_run: bool,
                     hb: str, ffprobe: str, state: StateStore,
                     log=print, progress: ProgressCB = None,
-                    should_stop: StopCB = None) -> bool:
+                    should_stop: StopCB = None, keep_awake: bool = True) -> bool:
+    """Run a movie job and keep the computer awake while it is working."""
+    guard = AwakeGuard(keep_awake and not dry_run)
+    if guard.start():
+        log("Sleep prevention enabled: the computer will stay awake while this job runs.")
+    try:
+        return _run_movie_entry_impl(
+            cfg, entry_id, dry_run=dry_run, hb=hb, ffprobe=ffprobe,
+            state=state, log=log, progress=progress, should_stop=should_stop)
+    finally:
+        if guard.active:
+            guard.stop()
+            log("Sleep prevention released.")
+
+
+def _run_movie_entry_impl(cfg: Config, entry_id: str, *, dry_run: bool,
+                          hb: str, ffprobe: str, state: StateStore,
+                          log=print, progress: ProgressCB = None,
+                          should_stop: StopCB = None) -> bool:
     def emit(**kw) -> None:
         if progress is not None:
             try:

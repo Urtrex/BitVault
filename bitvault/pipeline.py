@@ -13,6 +13,7 @@ from .analyzer import EncodeSettings, build_encode_args, duration_seconds, make_
 from .config import Config, SeriesConfig
 from .handbrake import run_encode
 from .hbscan import scan_titles
+from .power import AwakeGuard
 from .probe import ffprobe_json, verify_output
 from .series import (
     DISC_RE, DestShowIndex, DiscJob, EpisodeTask, PlanningError,
@@ -699,7 +700,19 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
     return all_ok and not stopped
 
 
-def run_job(cfg: Config, scfg: SeriesConfig, **kwargs) -> bool:
-    if scfg.strategy == "files_cumulative":
-        return run_files_series(cfg, scfg, **kwargs)
-    return run_series(cfg, scfg, **kwargs)
+def run_job(cfg: Config, scfg: SeriesConfig, *, keep_awake: bool = True,
+            **kwargs) -> bool:
+    """Run a series job and keep the computer awake while it is working."""
+    log = kwargs.get("log", print)
+    dry_run = bool(kwargs.get("dry_run", False))
+    guard = AwakeGuard(keep_awake and not dry_run)
+    if guard.start():
+        log("Sleep prevention enabled: the computer will stay awake while this job runs.")
+    try:
+        if scfg.strategy == "files_cumulative":
+            return run_files_series(cfg, scfg, **kwargs)
+        return run_series(cfg, scfg, **kwargs)
+    finally:
+        if guard.active:
+            guard.stop()
+            log("Sleep prevention released.")

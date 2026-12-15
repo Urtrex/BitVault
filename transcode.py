@@ -38,6 +38,9 @@ def main(argv: list[str] | None = None) -> int:
                              "(use the source folder name, e.g. 'FRIENDS (series)').")
     parser.add_argument("--max-discs", type=int, default=None,
                         help="Process only the first N discs (useful for testing).")
+    parser.add_argument("--allow-sleep", action="store_true",
+                        help="Allow Windows to sleep while the job runs "
+                             "(by default sleep is prevented).")
     args = parser.parse_args(argv)
 
     cfg = load_config(args.config)
@@ -78,7 +81,8 @@ def main(argv: list[str] | None = None) -> int:
             log(f"\n########## {key} -> {scfg.show} ##########")
             ok = run_job(cfg, scfg, dry_run=args.dry_run, hb=hb,
                          ffprobe=ffprobe, state=state, log=log,
-                         max_discs=args.max_discs)
+                         max_discs=args.max_discs,
+                         keep_awake=not args.allow_sleep)
             all_ok = all_ok and ok
     finally:
         state.close()

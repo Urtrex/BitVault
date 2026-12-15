@@ -10,11 +10,9 @@ Start via start_bitvault.bat, the desktop shortcut, PyCharm, or: pythonw gui.py
 
 from __future__ import annotations
 
-import ctypes
 import json
 import os
 import queue
-import subprocess
 import sys
 import threading
 import uuid
@@ -27,6 +25,7 @@ from tkinter import messagebox, ttk
 from bitvault.config import load_config
 from bitvault.movies import run_movie_entry, scan_movie_entries
 from bitvault.pipeline import run_job
+from bitvault.power import AwakeGuard, perform_after_action
 from bitvault.state import StateStore
 from bitvault.tools import check_tools, resolve_tool
 
@@ -61,46 +60,6 @@ CYAN_LIGHT = "#7DD3FC"
 GOLD = "#F59E0B"
 GREEN = "#4ADE80"
 RED = "#F87171"
-
-# Windows execution-state flags
-ES_CONTINUOUS = 0x80000000
-ES_SYSTEM_REQUIRED = 0x00000001
-CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
-
-
-def set_keep_awake(enabled: bool) -> bool:
-    """Prevent Windows from going to sleep while the queue is running."""
-    if os.name != "nt":
-        return False
-    try:
-        flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if enabled else 0)
-        ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags))
-        return True
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def perform_after_action(action: str, log) -> None:
-    """Run the selected power action after a successful queue run."""
-    if action == "Do nothing":
-        return
-    if os.name != "nt":
-        log(f"After-run action '{action}' is only supported on Windows.")
-        return
-    try:
-        if action == "Sleep":
-            log("After-run action: putting the computer to sleep.")
-            subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
-                             creationflags=CREATE_NO_WINDOW)
-        elif action == "Hibernate":
-            log("After-run action: hibernating the computer.")
-            subprocess.Popen(["shutdown", "/h"], creationflags=CREATE_NO_WINDOW)
-        elif action == "Shut down":
-            log("After-run action: shutting down in 60 seconds. Cancel with: shutdown /a")
-            subprocess.Popen(["shutdown", "/s", "/t", "60"], creationflags=CREATE_NO_WINDOW)
-    except Exception as exc:  # noqa: BLE001
-        log(f"Could not perform after-run action '{action}': {exc}")
-
 
 class BitVaultGUI:
     def __init__(self, root: tk.Tk):
@@ -699,11 +658,10 @@ class BitVaultGUI:
     def _process_queue(self, pending_ids: list[str], keep_awake: bool,
                        after_action: str, only_success: bool) -> None:
         state = None
-        awake_set = False
         had_error = False
         any_real_run = False
-        if keep_awake and set_keep_awake(True):
-            awake_set = True
+        guard = AwakeGuard(keep_awake)
+        if guard.start():
             self._thread_log("Sleep prevention enabled: the computer will stay awake while the queue runs.")
         try:
             state = StateStore(self.cfg.paths.state_db)
@@ -728,7 +686,7 @@ class BitVaultGUI:
                             self.cfg, item["movie_id"], dry_run=dry, hb=self.hb,
                             ffprobe=self.ffprobe, state=state,
                             log=self._thread_log, progress=self._thread_progress,
-                            should_stop=self.stop_event.is_set)
+                            should_stop=self.stop_event.is_set, keep_awake=False)
                     else:
                         scfg = self.cfg.series.get(item.get("key", ""))
                         if scfg is None:
@@ -739,7 +697,7 @@ class BitVaultGUI:
                                 self.cfg, scfg, dry_run=dry, hb=self.hb,
                                 ffprobe=self.ffprobe, state=state,
                                 log=self._thread_log, progress=self._thread_progress,
-                                should_stop=self.stop_event.is_set)
+                                should_stop=self.stop_event.is_set, keep_awake=False)
                     status = "done" if ok else ("stopped" if self.stop_event.is_set() else "error")
                 except Exception as exc:  # noqa: BLE001
                     self._thread_log(f"UNEXPECTED ERROR: {exc}")
@@ -753,8 +711,8 @@ class BitVaultGUI:
         finally:
             if state is not None:
                 state.close()
-            if awake_set:
-                set_keep_awake(False)
+            if guard.active:
+                guard.stop()
                 self._thread_log("Sleep prevention released.")
             stopped = self.stop_event.is_set()
             if after_action != "Do nothing":
