@@ -108,7 +108,8 @@ def build_cumulative(season_max: dict[int, int]) -> list[tuple[int, int]]:
 
 
 def discover_discs(cfg: Config, scfg: SeriesConfig,
-                   max_discs: int | None = None) -> list[DiscJob]:
+                   max_discs: int | None = None,
+                   only_discs: set[int] | None = None) -> list[DiscJob]:
     src_dir = cfg.paths.source_root / scfg.source_folder
     if not src_dir.exists():
         raise PlanningError(f"Source folder does not exist: {src_dir}")
@@ -134,6 +135,8 @@ def discover_discs(cfg: Config, scfg: SeriesConfig,
         discs.append(DiscJob(number=num, folder=d, label=d.name, start=start,
                              end=end, source=source, local_copy=local))
     discs.sort(key=lambda x: x.number)
+    if only_discs:
+        discs = [d for d in discs if d.number in only_discs]
     if max_discs is not None:
         discs = discs[:max_discs]
     return discs

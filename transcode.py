@@ -41,7 +41,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-sleep", action="store_true",
                         help="Allow Windows to sleep while the job runs "
                              "(by default sleep is prevented).")
+    parser.add_argument("--discs", default=None,
+                        help="Only process these disc numbers for series jobs "
+                             "(comma-separated, e.g. 20 or 20,21).")
     args = parser.parse_args(argv)
+    only_discs: set[int] | None = None
+    if args.discs:
+        try:
+            only_discs = {int(x.strip()) for x in args.discs.split(",") if x.strip()}
+        except ValueError:
+            print("ERROR: --discs must be a comma-separated list of disc numbers", file=sys.stderr)
+            return 2
 
     cfg = load_config(args.config)
     try:
@@ -82,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
             ok = run_job(cfg, scfg, dry_run=args.dry_run, hb=hb,
                          ffprobe=ffprobe, state=state, log=log,
                          max_discs=args.max_discs,
+                         only_discs=only_discs,
                          keep_awake=not args.allow_sleep)
             all_ok = all_ok and ok
     finally:

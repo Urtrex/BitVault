@@ -154,7 +154,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                hb: str, ffprobe: str, state: StateStore,
                log=print, max_discs: int | None = None,
                progress: ProgressCB = None,
-               should_stop: StopCB = None) -> bool:
+               should_stop: StopCB = None,
+               only_discs: set[int] | None = None) -> bool:
     def emit(**kw) -> None:
         if progress is not None:
             try:
@@ -180,7 +181,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
         log(f"ERROR: no existing episodes found in {show_dir} and no season_lengths configured.")
         return False
     try:
-        discs = discover_discs(cfg, scfg, max_discs=max_discs)
+        discs = discover_discs(cfg, scfg, max_discs=max_discs, only_discs=only_discs)
     except PlanningError as exc:
         log(f"ERROR while discovering discs: {exc}")
         return False
@@ -420,7 +421,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
 # ---------------------------------------------------------------------------
 
 def _discover_file_discs(cfg: Config, scfg: SeriesConfig,
-                         max_discs: int | None = None) -> list[dict]:
+                         max_discs: int | None = None,
+                         only_discs: set[int] | None = None) -> list[dict]:
     src_dir = cfg.paths.source_root / scfg.source_folder
     if not src_dir.exists():
         raise PlanningError(f"Source folder does not exist: {src_dir}")
@@ -442,6 +444,8 @@ def _discover_file_discs(cfg: Config, scfg: SeriesConfig,
         discs.append({"number": num, "folder": d, "label": d.name,
                       "start": start, "end": end, "files": files})
     discs.sort(key=lambda x: x["number"])
+    if only_discs:
+        discs = [d for d in discs if d["number"] in only_discs]
     if max_discs is not None:
         discs = discs[:max_discs]
     return discs
@@ -508,7 +512,8 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                      hb: str, ffprobe: str, state: StateStore,
                      log=print, max_discs: int | None = None,
                      progress: ProgressCB = None,
-                     should_stop: StopCB = None) -> bool:
+                     should_stop: StopCB = None,
+                     only_discs: set[int] | None = None) -> bool:
     def emit(**kw) -> None:
         if progress is not None:
             try:
@@ -522,7 +527,7 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
         log(f"ERROR: no episode layout known for {scfg.show}.")
         return False
     try:
-        discs = _discover_file_discs(cfg, scfg, max_discs=max_discs)
+        discs = _discover_file_discs(cfg, scfg, max_discs=max_discs, only_discs=only_discs)
     except PlanningError as exc:
         log(f"ERROR while discovering discs: {exc}")
         return False

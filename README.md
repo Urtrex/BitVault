@@ -135,6 +135,9 @@ invalid key shows an error and stays in the dialog so you can correct it.
 
 # Only the first 2 discs (useful for testing)
 .\.venv\Scripts\python.exe transcode.py --config config.toml --only "My Show (Discs)" --run --max-discs 2
+
+# Retry specific disc(s) only (e.g. after a fixed network error)
+.\.venv\Scripts\python.exe transcode.py --config config.toml --only "My Show (Discs)" --run --discs 20
 ```
 
 Re-running `--run` after an interruption is safe: finished files are skipped
