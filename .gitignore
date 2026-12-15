@@ -1,6 +1,7 @@
 # Local / personal files (do not commit)
 config.toml
 queue.json
+ui_settings.json
 state.db
 state.db-*
 logs/

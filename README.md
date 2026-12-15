@@ -1,8 +1,8 @@
-# Media Organizer
+# BitVault
 
-A simple Windows desktop app + Python tool that converts your movie and TV
-library to modern **HEVC 10-bit MKV** files with HandBrakeCLI and places them
-correctly in your **Plex** folders.
+**BitVault** is a simple Windows desktop app + Python tool that converts your
+movie and TV library to modern **HEVC 10-bit MKV** files with HandBrakeCLI and
+places them correctly in your **Plex** folders.
 
 It is designed for people who want the best of their original media (surround
 audio, all languages, subtitles, chapters) without manually fighting
@@ -19,7 +19,10 @@ HandBrake presets or Plex naming rules.
 > safety notes at the bottom of this file.
 
 - **Simple app**: type a movie or TV show name, add it to the queue and click
-  **Start**. You can watch the live progress and log.
+  **Start queue**. You can watch the live progress and log.
+- **Overnight-friendly**: optionally keep the computer awake during a long
+  run (prevent sleep) and choose an action after the queue finishes:
+  do nothing, sleep, hibernate or shut down (with a 60-second shutdown delay).
 - **Safe by default**: nothing is overwritten until the new file is encoded,
   verified and the old Plex file has been backed up.
 - **Drag-free**: all settings live in one readable `config.toml` file.
@@ -82,7 +85,8 @@ folder; you can also set full paths in `config.toml`.
      (for example `D:\MediaWork`)
    - `backup_dir`: where replaced Plex files are backed up
 3. Start the app:
-   - Double-click the **Media Organizer** shortcut on the desktop, or
+   - Double-click the **BitVault** shortcut on the desktop, or
+   - Double-click `start_bitvault.bat`, or
    - Run `pythonw gui.py`, or
    - In PyCharm: right-click `gui.py` and choose **Run 'gui'**.
 4. Type a movie or series name in the search box.
@@ -122,6 +126,14 @@ using `state.db`.
   clear finished ones, and the queue is saved locally in `queue.json`.
 - **Stop**: stops the queue after the current task/episode finishes (the
   current file is never left half-replaced).
+- **Run options**:
+  - *Keep computer awake while running* uses the Windows
+    `SetThreadExecutionState` API so the machine does not go to sleep while
+    encoding.
+  - *After the queue finishes* can put the computer to sleep, hibernate or shut
+    it down. By default the action only runs when every task succeeded; if
+    errors occurred or you pressed Stop, it is skipped.
+  - These preferences are stored locally in `ui_settings.json`.
 - **Live log**: everything is also written to `logs/`.
 
 ---
@@ -217,9 +229,12 @@ client does not support a stream.
 
 ```text
 transcode.py                 CLI entry point (dry-run / run)
-gui.py                       Desktop app (search, queue, live progress)
+gui.py                       BitVault desktop app (search, queue, live progress)
+start_bitvault.bat           Launcher for the desktop shortcut
+bitvault.ico / bitvault.png  Application icon (multi-resolution .ico + PNG)
+make_icon.py                 Regenerates bitvault.ico (needs Pillow)
 config.example.toml          Example configuration (copy to config.toml)
-media_organizer/
+bitvault/
   config.py                  TOML configuration loader
   tools.py                   Locate/check HandBrakeCLI and ffprobe
   hbscan.py                  HandBrakeCLI JSON scan parser

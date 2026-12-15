@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Media Organizer app: search for a movie or TV show, add it to the queue and let HandBrake do the work.
+"""BitVault — desktop app for converting movies and TV shows into Plex-ready MKV files.
 
-Start it from PyCharm (right-click -> Run 'gui'), from the desktop shortcut,
-or with:  pythonw gui.py
+Search for a movie or TV show, add it to the queue and let HandBrake do the work.
+Can keep the computer awake during a long run and optionally sleep/hibernate/shut
+down after the queue finishes.
+
+Start via start_bitvault.bat, the desktop shortcut, PyCharm, or: pythonw gui.py
 """
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import queue
+import subprocess
 import sys
 import threading
 import uuid
@@ -19,18 +24,23 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from media_organizer.config import load_config
-from media_organizer.movies import run_movie_entry, scan_movie_entries
-from media_organizer.pipeline import run_job
-from media_organizer.state import StateStore
-from media_organizer.tools import check_tools, resolve_tool
+from bitvault.config import load_config
+from bitvault.movies import run_movie_entry, scan_movie_entries
+from bitvault.pipeline import run_job
+from bitvault.state import StateStore
+from bitvault.tools import check_tools, resolve_tool
 
+APP_NAME = "BitVault"
 PROJECT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = PROJECT_DIR / "config.toml"
 QUEUE_FILE = PROJECT_DIR / "queue.json"
+SETTINGS_FILE = PROJECT_DIR / "ui_settings.json"
+ICON_PNG = PROJECT_DIR / "bitvault.png"
+ICON_ICO = PROJECT_DIR / "bitvault.ico"
 
 MODE_RUN = "Run (convert and add to Plex)"
 MODE_DRY = "Preview only (dry-run)"
+AFTER_ACTIONS = ["Do nothing", "Sleep", "Hibernate", "Shut down"]
 STATUS_MIGRATION = {
     "wachtend": "waiting",
     "bezig": "running",
@@ -39,13 +49,66 @@ STATUS_MIGRATION = {
     "gestopt": "stopped",
 }
 
+# BitVault palette
+BG = "#0F172A"
+BG_PANEL = "#131A2D"
+BG_INPUT = "#0B1222"
+BORDER = "#243047"
+FG = "#E2E8F0"
+MUTED = "#94A3B8"
+CYAN = "#38BDF8"
+CYAN_LIGHT = "#7DD3FC"
+GOLD = "#F59E0B"
+GREEN = "#4ADE80"
+RED = "#F87171"
 
-class MediaOrganizerGUI:
+# Windows execution-state flags
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+def set_keep_awake(enabled: bool) -> bool:
+    """Prevent Windows from going to sleep while the queue is running."""
+    if os.name != "nt":
+        return False
+    try:
+        flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if enabled else 0)
+        ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def perform_after_action(action: str, log) -> None:
+    """Run the selected power action after a successful queue run."""
+    if action == "Do nothing":
+        return
+    if os.name != "nt":
+        log(f"After-run action '{action}' is only supported on Windows.")
+        return
+    try:
+        if action == "Sleep":
+            log("After-run action: putting the computer to sleep.")
+            subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
+                             creationflags=CREATE_NO_WINDOW)
+        elif action == "Hibernate":
+            log("After-run action: hibernating the computer.")
+            subprocess.Popen(["shutdown", "/h"], creationflags=CREATE_NO_WINDOW)
+        elif action == "Shut down":
+            log("After-run action: shutting down in 60 seconds. Cancel with: shutdown /a")
+            subprocess.Popen(["shutdown", "/s", "/t", "60"], creationflags=CREATE_NO_WINDOW)
+    except Exception as exc:  # noqa: BLE001
+        log(f"Could not perform after-run action '{action}': {exc}")
+
+
+class BitVaultGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Media Organizer")
-        self.root.geometry("1180x880")
-        self.root.minsize(980, 700)
+        self.root.title(APP_NAME)
+        self.root.geometry("1280x860")
+        self.root.minsize(1080, 740)
+        self.root.configure(bg=BG)
 
         self.cfg = None
         self.cfg_error: str | None = None
@@ -69,60 +132,156 @@ class MediaOrganizerGUI:
         self.results: list[dict] = []
         self.result_by_iid: dict[str, dict] = {}
         self.index_loading = False
+        self._logo_img = None
 
+        self._setup_style()
         self._build_ui()
+        self._load_settings()
         self._refresh_tree()
         self.root.after(100, self._poll_ui)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._set_window_icon()
         if self.cfg_error:
             self._append_log(f"CONFIGURATION ERROR: {self.cfg_error}")
             self._append_log("Check config.toml and the tool paths.")
             self.index_status.set("Configuration error")
         else:
-            self._append_log(f"Config loaded: {CONFIG_PATH}")
+            self._append_log(f"{APP_NAME} ready. Config: {CONFIG_PATH}")
             self._start_index_scan()
 
-    # ------------------------------------------------------------------ UI
-    def _build_ui(self) -> None:
+    # ---------------------------------------------------------------- styling
+    def _setup_style(self) -> None:
         style = ttk.Style()
         try:
-            style.theme_use("vista")
+            style.theme_use("clam")
         except tk.TclError:
             pass
+        style.configure("TFrame", background=BG)
+        style.configure("Panel.TFrame", background=BG_PANEL)
+        style.configure("TLabel", background=BG, foreground=FG, font=("Segoe UI", 9))
+        style.configure("Panel.TLabel", background=BG_PANEL, foreground=FG, font=("Segoe UI", 9))
+        style.configure("Muted.TLabel", background=BG_PANEL, foreground=MUTED, font=("Segoe UI", 9))
+        style.configure("Header.TLabel", background=BG, foreground="#FFFFFF", font=("Segoe UI", 20, "bold"))
+        style.configure("SubHeader.TLabel", background=BG, foreground=MUTED, font=("Segoe UI", 10))
+        style.configure("TLabelframe", background=BG_PANEL, bordercolor=BORDER,
+                        lightcolor=BORDER, darkcolor=BORDER, relief="solid")
+        style.configure("TLabelframe.Label", background=BG_PANEL, foreground=CYAN,
+                        font=("Segoe UI", 10, "bold"))
+        style.configure("TButton", background="#1E293B", foreground=FG,
+                        bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
+                        padding=(10, 6), font=("Segoe UI", 9), relief="flat")
+        style.map("TButton",
+                  background=[("disabled", "#172033"), ("active", "#334155")],
+                  foreground=[("disabled", "#64748B")])
+        style.configure("Accent.TButton", background=CYAN, foreground="#0B1222",
+                        bordercolor=CYAN, lightcolor=CYAN, darkcolor=CYAN,
+                        padding=(14, 7), font=("Segoe UI", 10, "bold"), relief="flat")
+        style.map("Accent.TButton",
+                  background=[("disabled", "#1E3A4F"), ("active", CYAN_LIGHT)],
+                  foreground=[("disabled", "#64748B")])
+        style.configure("Stop.TButton", background="#3B1F2B", foreground="#FCA5A5",
+                        bordercolor="#7F1D1D", padding=(10, 6))
+        style.map("Stop.TButton",
+                  background=[("disabled", "#241A26"), ("active", "#5B2A3A")],
+                  foreground=[("disabled", "#64748B")])
+        style.configure("TEntry", fieldbackground=BG_INPUT, foreground=FG,
+                        insertcolor=CYAN, bordercolor=BORDER, lightcolor=BORDER,
+                        darkcolor=BORDER, padding=6)
+        style.configure("TCombobox", fieldbackground=BG_INPUT, background="#1E293B",
+                        foreground=FG, arrowcolor=CYAN, bordercolor=BORDER,
+                        lightcolor=BORDER, darkcolor=BORDER, padding=5)
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", BG_INPUT)],
+                  foreground=[("readonly", FG)],
+                  selectbackground=[("readonly", BG_INPUT)],
+                  selectforeground=[("readonly", FG)])
+        style.configure("TCheckbutton", background=BG_PANEL, foreground=FG,
+                        font=("Segoe UI", 9), focuscolor=BG_PANEL)
+        style.map("TCheckbutton", background=[("active", BG_PANEL)],
+                  foreground=[("active", FG)])
+        style.configure("Treeview", background=BG_INPUT, fieldbackground=BG_INPUT,
+                        foreground=FG, bordercolor=BORDER, lightcolor=BORDER,
+                        darkcolor=BORDER, rowheight=25, font=("Segoe UI", 9))
+        style.configure("Treeview.Heading", background="#1E293B", foreground=CYAN,
+                        bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
+                        relief="flat", font=("Segoe UI", 9, "bold"), padding=(6, 5))
+        style.map("Treeview",
+                  background=[("selected", "#164E63")],
+                  foreground=[("selected", "#FFFFFF")])
+        style.map("Treeview.Heading", background=[("active", "#26344D")])
+        style.configure("Horizontal.TProgressbar", troughcolor="#1E293B",
+                        background=CYAN, bordercolor=BORDER, lightcolor=CYAN,
+                        darkcolor=CYAN, thickness=16)
+        style.configure("Vertical.TScrollbar", background="#1E293B", troughcolor=BG_PANEL,
+                        bordercolor=BG_PANEL, arrowcolor=CYAN)
 
-        outer = ttk.Frame(self.root, padding=10)
+    def _set_window_icon(self) -> None:
+        try:
+            if ICON_ICO.exists():
+                self.root.iconbitmap(str(ICON_ICO))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _build_ui(self) -> None:
+        outer = ttk.Frame(self.root, style="TFrame", padding=16)
         outer.pack(fill="both", expand=True)
 
-        intro = ttk.Label(
-            outer, anchor="w",
-            text="Type a movie or TV show name, pick a result, add it to the queue, then click 'Start queue'.")
-        intro.pack(fill="x", pady=(0, 6))
+        # --- Header ---
+        header = ttk.Frame(outer, style="TFrame")
+        header.pack(fill="x", pady=(0, 12))
+        if ICON_PNG.exists():
+            try:
+                img = tk.PhotoImage(file=str(ICON_PNG))
+                factor = max(1, img.width() // 52)
+                self._logo_img = img.subsample(factor, factor)
+                tk.Label(header, image=self._logo_img, bg=BG, bd=0).pack(side="left", padx=(0, 12))
+            except Exception:  # noqa: BLE001
+                self._logo_img = None
+        title_box = ttk.Frame(header, style="TFrame")
+        title_box.pack(side="left", fill="x", expand=True)
+        ttk.Label(title_box, text=APP_NAME, style="Header.TLabel").pack(anchor="w")
+        ttk.Label(title_box, text="Turn movies and TV shows into Plex-ready HEVC MKV files.",
+                  style="SubHeader.TLabel").pack(anchor="w")
 
-        # --- Search ---
-        search_frame = ttk.LabelFrame(outer, text="1. Find a movie or TV show", padding=8)
+        # --- Two-column body ---
+        body = ttk.Frame(outer, style="TFrame")
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=3, uniform="cols")
+        body.columnconfigure(1, weight=2, uniform="cols")
+        body.rowconfigure(0, weight=1)
+        left = ttk.Frame(body, style="TFrame")
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        right = ttk.Frame(body, style="TFrame")
+        right.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+
+        # --- Search / results ---
+        search_frame = ttk.LabelFrame(left, text="1 · Find a movie or TV show", padding=10)
         search_frame.pack(fill="x")
 
-        row1 = ttk.Frame(search_frame)
+        row1 = ttk.Frame(search_frame, style="Panel.TFrame")
         row1.pack(fill="x")
-        ttk.Label(row1, text="Search:").pack(side="left")
+        ttk.Label(row1, text="Search:", style="Panel.TLabel").pack(side="left")
         self.search_var = tk.StringVar()
-        self.search_entry = ttk.Entry(row1, textvariable=self.search_var, width=44)
+        self.search_entry = ttk.Entry(row1, textvariable=self.search_var, width=38)
         self.search_entry.pack(side="left", padx=(6, 8))
         self.search_entry.bind("<KeyRelease>", lambda _e: self._refresh_results())
         self.search_entry.bind("<Return>", lambda _e: self._refresh_results())
         ttk.Button(row1, text="Search", command=self._refresh_results).pack(side="left")
-        ttk.Button(row1, text="Refresh library", command=self._start_index_scan).pack(side="left", padx=(8, 0))
-        self.index_status = tk.StringVar(value="Scanning library...")
-        ttk.Label(row1, textvariable=self.index_status).pack(side="left", padx=(12, 0))
+        ttk.Button(row1, text="Refresh", command=self._start_index_scan).pack(side="left", padx=(6, 0))
 
-        row2 = ttk.Frame(search_frame)
+        row_status = ttk.Frame(search_frame, style="Panel.TFrame")
+        row_status.pack(fill="x", pady=(6, 0))
+        self.index_status = tk.StringVar(value="Scanning library...")
+        ttk.Label(row_status, textvariable=self.index_status, style="Muted.TLabel").pack(side="left")
+
+        row2 = ttk.Frame(search_frame, style="Panel.TFrame")
         row2.pack(fill="both", expand=True, pady=(8, 0))
-        cols = ("type", "source", "show", "target", "info")
-        self.results_tree = ttk.Treeview(row2, columns=cols, show="headings", height=7,
+        cols = ("type", "show", "source", "target", "info")
+        self.results_tree = ttk.Treeview(row2, columns=cols, show="headings", height=6,
                                          selectmode="browse")
-        heads = {"type": "Type", "source": "Source", "show": "Title",
+        heads = {"type": "Type", "show": "Title", "source": "Source",
                  "target": "Plex destination", "info": "Info"}
-        widths = {"type": 60, "source": 300, "show": 180, "target": 330, "info": 250}
+        widths = {"type": 62, "show": 165, "source": 210, "target": 225, "info": 175}
         for c in cols:
             self.results_tree.heading(c, text=heads[c])
             self.results_tree.column(c, width=widths[c], anchor="w",
@@ -131,27 +290,28 @@ class MediaOrganizerGUI:
         rsb = ttk.Scrollbar(row2, orient="vertical", command=self.results_tree.yview)
         rsb.pack(side="right", fill="y")
         self.results_tree.configure(yscrollcommand=rsb.set)
+        self.results_tree.tag_configure("warn", foreground=GOLD)
         self.results_tree.bind("<Double-1>", lambda _e: self._add_selected_result())
 
-        row3 = ttk.Frame(search_frame)
+        row3 = ttk.Frame(search_frame, style="Panel.TFrame")
         row3.pack(fill="x", pady=(8, 0))
-        ttk.Label(row3, text="Mode:").pack(side="left")
+        ttk.Label(row3, text="Mode:", style="Panel.TLabel").pack(side="left")
         self.mode_var = tk.StringVar(value=MODE_RUN)
-        ttk.Combobox(row3, textvariable=self.mode_var, state="readonly", width=32,
-                     values=[MODE_RUN, MODE_DRY]).pack(side="left", padx=(6, 12))
-        ttk.Button(row3, text="Add to queue (or double-click)",
+        ttk.Combobox(row3, textvariable=self.mode_var, state="readonly", width=30,
+                     values=[MODE_RUN, MODE_DRY]).pack(side="left", padx=(6, 10))
+        ttk.Button(row3, text="Add to queue", style="Accent.TButton",
                    command=self._add_selected_result).pack(side="left")
 
         # --- Queue ---
-        q_frame = ttk.LabelFrame(outer, text="2. Queue", padding=8)
-        q_frame.pack(fill="both", expand=True, pady=(10, 8))
+        q_frame = ttk.LabelFrame(left, text="2 · Queue", padding=10)
+        q_frame.pack(fill="both", expand=True, pady=(10, 0))
         qcols = ("source", "show", "mode", "status", "progress", "action")
         self.tree = ttk.Treeview(q_frame, columns=qcols, show="headings", height=8,
                                  selectmode="browse")
         qheads = {"source": "Source", "show": "Title", "mode": "Mode", "status": "Status",
                   "progress": "Progress", "action": "Current action"}
-        qwidths = {"source": 210, "show": 190, "mode": 90, "status": 95,
-                   "progress": 85, "action": 320}
+        qwidths = {"source": 165, "show": 155, "mode": 65, "status": 78,
+                   "progress": 68, "action": 230}
         for c in qcols:
             self.tree.heading(c, text=qheads[c])
             self.tree.column(c, width=qwidths[c], anchor="w", stretch=(c == "action"))
@@ -159,9 +319,13 @@ class MediaOrganizerGUI:
         qsb = ttk.Scrollbar(q_frame, orient="vertical", command=self.tree.yview)
         qsb.pack(side="right", fill="y")
         self.tree.configure(yscrollcommand=qsb.set)
+        self.tree.tag_configure("done", foreground=GREEN)
+        self.tree.tag_configure("error", foreground=RED)
+        self.tree.tag_configure("running", foreground=CYAN)
+        self.tree.tag_configure("stopped", foreground=GOLD)
 
-        qbtns = ttk.Frame(outer)
-        qbtns.pack(fill="x")
+        qbtns = ttk.Frame(left, style="TFrame")
+        qbtns.pack(fill="x", pady=(10, 0))
         self.remove_btn = ttk.Button(qbtns, text="Remove", command=self._remove_selected)
         self.remove_btn.pack(side="left")
         self.up_btn = ttk.Button(qbtns, text="Move up", command=lambda: self._move(-1))
@@ -170,31 +334,84 @@ class MediaOrganizerGUI:
         self.down_btn.pack(side="left", padx=(6, 0))
         self.clear_btn = ttk.Button(qbtns, text="Clear finished", command=self._clear_done)
         self.clear_btn.pack(side="left", padx=(6, 0))
-        ttk.Button(qbtns, text="Open log folder", command=self._open_logs).pack(side="right")
 
-        ctrl = ttk.Frame(outer)
-        ctrl.pack(fill="x", pady=(10, 4))
-        self.start_btn = ttk.Button(ctrl, text="Start queue", command=self._start_queue)
-        self.start_btn.pack(side="left")
-        self.stop_btn = ttk.Button(ctrl, text="Stop (after current task)", command=self._stop_queue,
-                                   state="disabled")
-        self.stop_btn.pack(side="left", padx=(8, 0))
-        self.progress = ttk.Progressbar(ctrl, mode="determinate", maximum=100)
-        self.progress.pack(side="left", fill="x", expand=True, padx=(14, 8))
-        self.progress_var = tk.StringVar(value="0 / 0")
-        ttk.Label(ctrl, textvariable=self.progress_var, width=16).pack(side="left")
+        # --- Run options ---
+        opt_frame = ttk.LabelFrame(right, text="Run options", padding=10)
+        opt_frame.pack(fill="x")
+        self.keep_awake_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt_frame, text="Keep computer awake while running (prevent sleep)",
+                        variable=self.keep_awake_var,
+                        command=self._save_settings).pack(anchor="w")
+        ttk.Label(opt_frame, text="After the queue finishes:", style="Panel.TLabel").pack(
+            anchor="w", pady=(10, 2))
+        self.after_action_var = tk.StringVar(value="Do nothing")
+        after_combo = ttk.Combobox(opt_frame, textvariable=self.after_action_var,
+                                   state="readonly", width=18, values=AFTER_ACTIONS)
+        after_combo.pack(anchor="w")
+        after_combo.bind("<<ComboboxSelected>>", lambda _e: self._save_settings())
+        self.only_success_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt_frame, text="Only perform the after-action if all tasks succeeded",
+                        variable=self.only_success_var,
+                        command=self._save_settings).pack(anchor="w", pady=(8, 0))
+        ttk.Label(opt_frame, foreground=MUTED,
+                  text="Tip for long/overnight runs. Shutdown has a 60-second delay "
+                       "(cancel with: shutdown /a).",
+                  style="Muted.TLabel", wraplength=360).pack(anchor="w", pady=(8, 0))
 
-        self.current_var = tk.StringVar(value="No task running")
-        ttk.Label(outer, textvariable=self.current_var, anchor="w").pack(fill="x")
-
-        log_frame = ttk.LabelFrame(outer, text="Live log", padding=6)
-        log_frame.pack(fill="both", expand=True, pady=(6, 0))
-        self.log_text = tk.Text(log_frame, height=10, wrap="word", state="disabled",
-                                font=("Consolas", 9))
+        # --- Log ---
+        log_frame = ttk.LabelFrame(right, text="Live log", padding=8)
+        log_frame.pack(fill="both", expand=True, pady=(10, 0))
+        self.log_text = tk.Text(log_frame, height=16, wrap="word", state="disabled",
+                                font=("Consolas", 9), bg=BG_INPUT, fg="#CBD5E1",
+                                insertbackground=CYAN, relief="flat", bd=0,
+                                selectbackground="#164E63")
         self.log_text.pack(side="left", fill="both", expand=True)
         lsb = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
         lsb.pack(side="right", fill="y")
         self.log_text.configure(yscrollcommand=lsb.set)
+
+        # --- Bottom controls ---
+        ctrl = ttk.Frame(outer, style="TFrame")
+        ctrl.pack(fill="x", pady=(14, 4))
+        self.start_btn = ttk.Button(ctrl, text="▶ Start queue", style="Accent.TButton",
+                                    command=self._start_queue)
+        self.start_btn.pack(side="left")
+        self.stop_btn = ttk.Button(ctrl, text="■ Stop (after current task)", style="Stop.TButton",
+                                   command=self._stop_queue, state="disabled")
+        self.stop_btn.pack(side="left", padx=(8, 0))
+        ttk.Button(ctrl, text="Open log folder", command=self._open_logs).pack(side="left", padx=(8, 0))
+        self.progress = ttk.Progressbar(ctrl, mode="determinate", maximum=100)
+        self.progress.pack(side="left", fill="x", expand=True, padx=(16, 8))
+        self.progress_var = tk.StringVar(value="0 / 0")
+        ttk.Label(ctrl, textvariable=self.progress_var, style="TLabel", width=18).pack(side="left")
+
+        self.current_var = tk.StringVar(value="No task running")
+        ttk.Label(outer, textvariable=self.current_var, style="SubHeader.TLabel",
+                  anchor="w").pack(fill="x")
+
+    # -------------------------------------------------------------- settings
+    def _load_settings(self) -> None:
+        data = {}
+        try:
+            if SETTINGS_FILE.exists():
+                data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            data = {}
+        self.keep_awake_var.set(bool(data.get("keep_awake", True)))
+        action = data.get("after_action", "Do nothing")
+        self.after_action_var.set(action if action in AFTER_ACTIONS else "Do nothing")
+        self.only_success_var.set(bool(data.get("only_if_success", True)))
+
+    def _save_settings(self) -> None:
+        data = {
+            "keep_awake": bool(self.keep_awake_var.get()),
+            "after_action": self.after_action_var.get(),
+            "only_if_success": bool(self.only_success_var.get()),
+        }
+        try:
+            SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except OSError:
+            pass
 
     # ------------------------------------------------------- search index
     def _start_index_scan(self) -> None:
@@ -258,16 +475,17 @@ class MediaOrganizerGUI:
             self.results_tree.delete(iid)
         self.result_by_iid = {}
         tokens = self.search_var.get().lower().split() if hasattr(self, "search_var") else []
-        filtered = [r for r in self.results
-                    if all(tok in r["search"] for tok in tokens)]
+        filtered = [r for r in self.results if all(tok in r["search"] for tok in tokens)]
         filtered.sort(key=lambda r: r["sort"])
         for r in filtered[:500]:
             self.result_by_iid[r["iid"]] = r
             info = r["info"]
+            tags = ()
             if r["kind"] == "movie" and not r["resolved"]:
                 info = "⚠ " + info
-            self.results_tree.insert("", "end", iid=r["iid"],
-                                     values=(r["type"], r["source"], r["show"],
+                tags = ("warn",)
+            self.results_tree.insert("", "end", iid=r["iid"], tags=tags,
+                                     values=(r["type"], r["show"], r["source"],
                                              r["target"], info))
         if self.results:
             movies = len([r for r in self.results if r["kind"] == "movie"])
@@ -329,7 +547,6 @@ class MediaOrganizerGUI:
                     continue
                 if it.get("kind") == "movie" and "movie_id" not in it:
                     continue
-                # migrate old Dutch status/field names from earlier versions
                 if "source" not in it and "bron" in it:
                     it["source"] = it.pop("bron")
                 status = it.get("status")
@@ -407,10 +624,11 @@ class MediaOrganizerGUI:
             done = it.get("processed", 0)
             prog = f"{done}/{total}" if total else (str(done) if done else "")
             mode = "dry-run" if it.get("mode") == "dry-run" else "run"
-            self.tree.insert("", "end", iid=it["id"],
+            status = it.get("status", "waiting")
+            tags = (status,) if status in ("done", "error", "running", "stopped") else ()
+            self.tree.insert("", "end", iid=it["id"], tags=tags,
                              values=(it.get("source", ""), it.get("show", ""), mode,
-                                     it.get("status", "waiting"), prog,
-                                     it.get("action", "")))
+                                     status, prog, it.get("action", "")))
         if selected and self.tree.exists(selected):
             self.tree.selection_set(selected)
         self._update_buttons()
@@ -457,12 +675,18 @@ class MediaOrganizerGUI:
         if not any(it.get("status") == "waiting" for it in self.items):
             messagebox.showinfo("Queue", "There are no waiting tasks in the queue.")
             return
+        self._save_settings()
         self.running = True
         self.stop_event.clear()
         self._update_buttons()
         pending_ids = [it["id"] for it in self.items if it.get("status") == "waiting"]
-        self.worker = threading.Thread(target=self._process_queue, args=(pending_ids,),
-                                       daemon=True)
+        keep_awake = bool(self.keep_awake_var.get())
+        after_action = self.after_action_var.get()
+        only_success = bool(self.only_success_var.get())
+        self.worker = threading.Thread(
+            target=self._process_queue,
+            args=(pending_ids, keep_awake, after_action, only_success),
+            daemon=True)
         self.worker.start()
 
     def _stop_queue(self) -> None:
@@ -472,8 +696,15 @@ class MediaOrganizerGUI:
         self._append_log("Stop requested: the queue will stop after the current task/episode.")
         self.stop_btn.configure(state="disabled")
 
-    def _process_queue(self, pending_ids: list[str]) -> None:
+    def _process_queue(self, pending_ids: list[str], keep_awake: bool,
+                       after_action: str, only_success: bool) -> None:
         state = None
+        awake_set = False
+        had_error = False
+        any_real_run = False
+        if keep_awake and set_keep_awake(True):
+            awake_set = True
+            self._thread_log("Sleep prevention enabled: the computer will stay awake while the queue runs.")
         try:
             state = StateStore(self.cfg.paths.state_db)
             for item_id in pending_ids:
@@ -486,6 +717,8 @@ class MediaOrganizerGUI:
                 self.ui_queue.put(("status", item_id, "running", "", None, 0))
                 kind = item.get("kind", "series")
                 dry = item.get("mode") == "dry-run"
+                if not dry:
+                    any_real_run = True
                 self.ui_queue.put(("log", f"=== Starting task: {item.get('source', '')} -> "
                                           f"{item.get('show', '')} "
                                           f"({'dry-run' if dry else 'run'}) ==="))
@@ -511,6 +744,8 @@ class MediaOrganizerGUI:
                 except Exception as exc:  # noqa: BLE001
                     self._thread_log(f"UNEXPECTED ERROR: {exc}")
                     status = "error"
+                if status == "error":
+                    had_error = True
                 self.ui_queue.put(("status", item_id, status, "", None, None))
                 self.ui_queue.put(("log", f"=== Task finished with status: {status} ==="))
                 if self.stop_event.is_set():
@@ -518,6 +753,18 @@ class MediaOrganizerGUI:
         finally:
             if state is not None:
                 state.close()
+            if awake_set:
+                set_keep_awake(False)
+                self._thread_log("Sleep prevention released.")
+            stopped = self.stop_event.is_set()
+            if after_action != "Do nothing":
+                allowed = (not stopped and any_real_run
+                           and (not had_error or not only_success))
+                if allowed:
+                    perform_after_action(after_action, self._thread_log)
+                else:
+                    self._thread_log(f"After-run action '{after_action}' skipped "
+                                     "(queue stopped, had errors, or only dry-run tasks).")
             self.ui_queue.put(("worker_done",))
 
     # -------------------------------------------------------------- UI poll
@@ -608,6 +855,7 @@ class MediaOrganizerGUI:
             messagebox.showinfo("Busy", "The queue is still running. Click 'Stop' first "
                                         "and wait until the current task has finished.")
             return
+        self._save_settings()
         self._save_queue()
         self.root.destroy()
 
@@ -618,7 +866,7 @@ def main() -> int:
     except Exception:  # noqa: BLE001
         pass
     root = tk.Tk()
-    app = MediaOrganizerGUI(root)
+    app = BitVaultGUI(root)
     if "--self-test" in sys.argv:
         root.update()
         root.after(200, root.destroy)

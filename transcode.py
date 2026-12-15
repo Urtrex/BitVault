@@ -13,10 +13,10 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from media_organizer.config import load_config
-from media_organizer.pipeline import run_job
-from media_organizer.state import StateStore
-from media_organizer.tools import check_tools, resolve_tool
+from bitvault.config import load_config
+from bitvault.pipeline import run_job
+from bitvault.state import StateStore
+from bitvault.tools import check_tools, resolve_tool
 
 
 def main(argv: list[str] | None = None) -> int:
