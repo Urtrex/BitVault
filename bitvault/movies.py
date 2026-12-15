@@ -13,6 +13,7 @@ from .analyzer import build_encode_args, duration_seconds, is_commentary_title, 
 from .config import Config
 from .handbrake import run_encode
 from .hbscan import scan_titles
+from .metadata import sanitize_title_for_path
 from .power import AwakeGuard
 from .probe import verify_output
 from .state import StateStore
@@ -69,6 +70,17 @@ def _norm(text: str) -> str:
 def _norm_alias(name: str) -> str:
     noyear = re.sub(r"\s*\(\d{4}\)\s*$", "", name).strip()
     return _norm(noyear)
+
+
+def make_new_movie_target(cfg: Config, title: str, year: int | None) -> MovieTarget:
+    """Build a Plex target for a new movie (folder does not need to exist yet)."""
+    clean = sanitize_title_for_path(title)
+    folder_name = f"{clean} ({year})" if year else clean
+    plex_folder = cfg.paths.movies_dest / folder_name
+    target_path = plex_folder / f"{folder_name}.mkv"
+    return MovieTarget(plex_folder=plex_folder, old_path=None,
+                       target_path=target_path, backup_path=None,
+                       existing=target_path.exists())
 
 
 def build_plex_index(cfg: Config) -> dict[str, list[PlexFolder]]:
@@ -246,7 +258,8 @@ def _choose_main_title(titles: list[dict], main_idx: int) -> dict | None:
 def run_movie_entry(cfg: Config, entry_id: str, *, dry_run: bool,
                     hb: str, ffprobe: str, state: StateStore,
                     log=print, progress: ProgressCB = None,
-                    should_stop: StopCB = None, keep_awake: bool = True) -> bool:
+                    should_stop: StopCB = None, keep_awake: bool = True,
+                    metadata: dict | None = None) -> bool:
     """Run a movie job and keep the computer awake while it is working."""
     guard = AwakeGuard(keep_awake and not dry_run)
     if guard.start():
@@ -254,7 +267,8 @@ def run_movie_entry(cfg: Config, entry_id: str, *, dry_run: bool,
     try:
         return _run_movie_entry_impl(
             cfg, entry_id, dry_run=dry_run, hb=hb, ffprobe=ffprobe,
-            state=state, log=log, progress=progress, should_stop=should_stop)
+            state=state, log=log, progress=progress, should_stop=should_stop,
+            metadata=metadata)
     finally:
         if guard.active:
             guard.stop()
@@ -264,7 +278,8 @@ def run_movie_entry(cfg: Config, entry_id: str, *, dry_run: bool,
 def _run_movie_entry_impl(cfg: Config, entry_id: str, *, dry_run: bool,
                           hb: str, ffprobe: str, state: StateStore,
                           log=print, progress: ProgressCB = None,
-                          should_stop: StopCB = None) -> bool:
+                          should_stop: StopCB = None,
+                          metadata: dict | None = None) -> bool:
     def emit(**kw) -> None:
         if progress is not None:
             try:
@@ -279,13 +294,17 @@ def _run_movie_entry_impl(cfg: Config, entry_id: str, *, dry_run: bool,
     log(f"Movie: {entry.display}")
     emit(event="job_start", total_episodes=1, discs=1, show=entry.display,
          mode="dry_run" if dry_run else "run")
-    if entry.target is None:
+    target = entry.target
+    if metadata and metadata.get("title"):
+        target = make_new_movie_target(cfg, str(metadata["title"]),
+                                       metadata.get("year"))
+        log(f"  metadata target: {target.target_path}")
+    if target is None:
         msg = f"no unambiguous Plex target: {entry.info}"
         log(f"ERROR: {msg}")
         state.record_failure(entry.source, 0, entry_id, msg)
         emit(event="job_end", success=0, skipped=0, failures=1, stopped=False)
         return False
-    target = entry.target
     if target.existing and target.target_path.exists():
         log(f"  [SKIP] {target.target_path.name} already exists in Plex.")
         if not dry_run:

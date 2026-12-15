@@ -165,12 +165,20 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
     show_dir = cfg.paths.series_dest / scfg.show
     backup_show_root = cfg.paths.backup_dir / "Series" / scfg.show
     dest_index = scan_dest_show(show_dir)
-    if not dest_index.season_max:
-        log(f"ERROR: no existing episodes found in {show_dir}")
+    if dest_index.season_max:
+        cumulative = build_cumulative(dest_index.season_max)
+        log(f"Show '{scfg.show}': found {len(cumulative)} episodes in Plex "
+            f"({len(dest_index.season_dirs)} season(s)).")
+    elif scfg.season_lengths:
+        cumulative = []
+        for s_idx, length in enumerate(scfg.season_lengths, start=1):
+            for ep in range(1, length + 1):
+                cumulative.append((s_idx, ep))
+        log(f"Show '{scfg.show}': new show, {len(cumulative)} episodes expected "
+            f"from season_lengths.")
+    else:
+        log(f"ERROR: no existing episodes found in {show_dir} and no season_lengths configured.")
         return False
-    cumulative = build_cumulative(dest_index.season_max)
-    log(f"Show '{scfg.show}': found {len(cumulative)} episodes in Plex "
-        f"({len(dest_index.season_dirs)} season(s)).")
     try:
         discs = discover_discs(cfg, scfg, max_discs=max_discs)
     except PlanningError as exc:

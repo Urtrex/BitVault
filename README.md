@@ -25,6 +25,11 @@ HandBrake presets or Plex naming rules.
   `--allow-sleep` to disable it in the CLI) and can perform an action after the
   queue finishes: do nothing, sleep, hibernate or shut down (with a 60-second
   shutdown delay).
+- **Online metadata for new titles**: for a new movie or TV show you only need a
+  source folder with the title. BitVault looks up the title, release year and
+  overview via **TMDB** (movies + TV; free API key) and **TVmaze** (TV, no key
+  needed), lets you confirm the match in a dialog, and creates the correct Plex
+  folder/file name automatically.
 - **Safe by default**: nothing is overwritten until the new file is encoded,
   verified and the old Plex file has been backed up.
 - **Drag-free**: all settings live in one readable `config.toml` file.
@@ -96,6 +101,11 @@ folder; you can also set full paths in `config.toml`.
    (dry-run)** and click **Add to queue**.
 6. Click **Start queue** and watch the status, progress and live log.
 
+On first start BitVault asks for a free **TMDB API key** and shows the steps
+inside the app (**API keys & help** button in the top-right corner). TV shows
+also work without any key via TVmaze. The key is stored locally in
+`secrets.json` (ignored by Git) and is never uploaded.
+
 > **Tip:** try **Preview only (dry-run)** first. It shows exactly what would be
 > encoded and where it would be placed, without changing anything.
 
@@ -139,6 +149,14 @@ using `state.db`.
     it down. By default the action only runs when every task succeeded; if
     errors occurred or you pressed Stop, it is skipped.
   - These preferences are stored locally in `ui_settings.json`.
+- **Online metadata for new movies/TV shows**: unresolved movie entries and
+  unconfigured TV disc sets get a lookup button flow. A confirmation dialog shows
+  the metadata candidates (title, year, original title, provider, overview) so
+  you can pick the right match. The result is queued as a normal task.
+- **API keys & help**: a documentation dialog in the app explains how to get a
+  free TMDB key (with a button to open the TMDB API settings page) and that
+  TVmaze needs no key. Keys live in `secrets.json`, lookups are cached in
+  `metadata_cache.db` for 30 days.
 - **Live log**: everything is also written to `logs/`.
 
 ---
@@ -180,6 +198,18 @@ See `config.example.toml` for a fully commented example.
 ### `[subtitles]`
 - `keep_all_embedded`: keep all embedded subtitle tracks
 - `include_external_subs`, `srt_codeset`
+
+### `[metadata]`
+Online lookup for new titles:
+
+| Key | Meaning |
+|---|---|
+| `provider` | `tmdb` (movies + TV) |
+| `language` | TMDB language for titles/overviews, e.g. `en-US` or `nl-NL` |
+| `tvmaze_fallback` | Use keyless TVmaze for TV shows when TMDB has no key/fails |
+| `cache_file` | Local SQLite response cache (default `metadata_cache.db`) |
+| `timeout_seconds` | HTTP timeout for metadata requests |
+| `tmdb_api_key` | Optional key in local `config.toml` (or env `BITVAULT_TMDB_API_KEY`; the GUI saves it to `secrets.json`) |
 
 ### `[safety]`
 - `delete_backups_on_success` (default `true`): temporary local copies (ISO
@@ -255,6 +285,8 @@ bitvault/
   probe.py                   ffprobe wrapper + output verification
   handbrake.py               Runs HandBrakeCLI with logging
   transfer.py                Chunked copy/upload/backup with size verification
+  power.py                   Windows sleep prevention + after-run power actions
+  metadata.py                TMDB/TVmaze lookups, candidate ranking, cache
   state.py                   SQLite state (resume support, failures)
   series.py                  Series/disc discovery and episode mapping
   pipeline.py                Series runners (discs and separate files)
@@ -306,6 +338,16 @@ actually used from it**, so readers can see where ideas came from.
   <https://support.plex.tv/articles/204377253-what-media-formats-are-supported/>
   - **Used for:** confirming that MKV is suitable for Plex and understanding
     client-dependent Direct Play / remuxing behaviour.
+
+### Online metadata APIs
+- **TMDB (The Movie Database) API**: <https://developer.themoviedb.org/docs>
+  - **What we used:** movie and TV search (`/search/movie`, `/search/tv`),
+    release/first-air years, overviews, original titles and TV season details
+    (`/tv/{id}`). TMDB requires a free API key; responses are cached locally.
+  - Attribution: *This product uses the TMDB API but is not endorsed or certified by TMDB.*
+- **TVmaze API**: <https://www.tvmaze.com/api>
+  - **What we used:** keyless TV show search and episode lists to derive season
+    lengths; used as the automatic TV fallback (rate-limited per IP).
 
 ### FFmpeg / ffprobe
 - FFmpeg documentation: <https://ffmpeg.org/ffmpeg.html>

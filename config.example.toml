@@ -52,6 +52,20 @@ keep_all_embedded = true
 include_external_subs = true
 srt_codeset = 'UTF-8'
 
+[metadata]
+# Online lookups for new movies and TV shows (when you only give the title in the source folder).
+# - TV shows: TVmaze needs no account or API key and is used automatically as fallback.
+# - Movies: TMDB requires a free API key. Add it in the app via "API keys & help"
+#   (stored locally in secrets.json, ignored by Git), or set the environment variable
+#   BITVAULT_TMDB_API_KEY, or put it in your local config.toml below.
+# TMDB attribution: This product uses the TMDB API but is not endorsed or certified by TMDB.
+provider = 'tmdb'
+language = 'en-US'
+tvmaze_fallback = true
+cache_file = 'metadata_cache.db'
+timeout_seconds = 15
+# tmdb_api_key = ''
+
 [safety]
 # Temporary local copies (ISO copies, encoded temp files, .part files) are
 # always permanently deleted after every disc/task (bypasses the Windows

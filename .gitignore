@@ -1,5 +1,7 @@
 # Local / personal files (do not commit)
 config.toml
+secrets.json
+metadata_cache.db
 queue.json
 ui_settings.json
 state.db

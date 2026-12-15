@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +59,17 @@ class SubtitlesConfig:
 
 
 @dataclass
+class MetadataConfig:
+    provider: str = "tmdb"
+    language: str = "en-US"
+    tmdb_api_key: str = ""
+    tvmaze_fallback: bool = True
+    cache_file: Path = Path("metadata_cache.db")
+    secrets_file: Path = Path("secrets.json")
+    timeout_seconds: float = 15.0
+
+
+@dataclass
 class SeriesConfig:
     source_folder: str
     show: str
@@ -81,6 +93,7 @@ class Config:
     series: dict[str, SeriesConfig]
     ignore_source_folders: list[str] = field(default_factory=list)
     delete_backups_on_success: bool = True
+    metadata: MetadataConfig = field(default_factory=MetadataConfig)
 
 
 def _p(value: Any) -> Path:
@@ -169,7 +182,33 @@ def load_config(path: str | Path) -> Config:
         "ignore_source_folders", [])]
     safety = raw.get("safety", {})
     delete_backups = bool(safety.get("delete_backups_on_success", True))
+
+    m = raw.get("metadata", {})
+    cache_file = _p(m.get("cache_file", "metadata_cache.db"))
+    if not cache_file.is_absolute():
+        cache_file = base / cache_file
+    secrets_file = base / "secrets.json"
+    secrets_key = ""
+    try:
+        import json as _json
+        if secrets_file.exists():
+            secrets_key = str(_json.loads(
+                secrets_file.read_text(encoding="utf-8")).get("tmdb_api_key") or "")
+    except Exception:  # noqa: BLE001
+        secrets_key = ""
+    tmdb_key = (os.environ.get("BITVAULT_TMDB_API_KEY")
+                or secrets_key or str(m.get("tmdb_api_key") or ""))
+    metadata = MetadataConfig(
+        provider=str(m.get("provider", "tmdb")).lower(),
+        language=str(m.get("language", "en-US")),
+        tmdb_api_key=tmdb_key.strip(),
+        tvmaze_fallback=bool(m.get("tvmaze_fallback", True)),
+        cache_file=cache_file,
+        secrets_file=secrets_file,
+        timeout_seconds=float(m.get("timeout_seconds", 15.0)),
+    )
     return Config(base_dir=base, paths=paths, tools=tools, encoding=encoding,
                   audio=audio, subtitles=subtitles, series=series,
                   ignore_source_folders=ignore_folders,
-                  delete_backups_on_success=delete_backups)
+                  delete_backups_on_success=delete_backups,
+                  metadata=metadata)

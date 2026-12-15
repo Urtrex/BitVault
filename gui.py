@@ -22,12 +22,18 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from bitvault.config import load_config
+from bitvault.config import SeriesConfig, load_config
+from bitvault.metadata import (
+    MetadataClient, MetadataError, MetadataKeyMissing, derive_season_lengths,
+    load_tmdb_api_key, query_from_name, sanitize_title_for_path,
+    save_tmdb_api_key, scan_unconfigured_series,
+)
 from bitvault.movies import run_movie_entry, scan_movie_entries
 from bitvault.pipeline import run_job
 from bitvault.power import AwakeGuard, perform_after_action
 from bitvault.state import StateStore
 from bitvault.tools import check_tools, resolve_tool
+import webbrowser
 
 APP_NAME = "BitVault"
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -92,6 +98,8 @@ class BitVaultGUI:
         self.result_by_iid: dict[str, dict] = {}
         self.index_loading = False
         self._logo_img = None
+        self._metadata_inflight: set[str] = set()
+        self._metadata_prompt_dismissed = False
 
         self._setup_style()
         self._build_ui()
@@ -107,6 +115,8 @@ class BitVaultGUI:
         else:
             self._append_log(f"{APP_NAME} ready. Config: {CONFIG_PATH}")
             self._start_index_scan()
+            if "--self-test" not in sys.argv:
+                self.root.after(700, self._maybe_prompt_metadata_setup)
 
     # ---------------------------------------------------------------- styling
     def _setup_style(self) -> None:
@@ -201,6 +211,13 @@ class BitVaultGUI:
         ttk.Label(title_box, text=APP_NAME, style="Header.TLabel").pack(anchor="w")
         ttk.Label(title_box, text="Turn movies and TV shows into Plex-ready HEVC MKV files.",
                   style="SubHeader.TLabel").pack(anchor="w")
+        meta_frame = ttk.Frame(header, style="TFrame")
+        meta_frame.pack(side="right")
+        ttk.Button(meta_frame, text="API keys & help", style="Accent.TButton",
+                   command=lambda: self._open_api_dialog(first_run=False)).pack(side="right")
+        self.metadata_status = tk.StringVar(value="")
+        ttk.Label(meta_frame, textvariable=self.metadata_status,
+                  style="SubHeader.TLabel").pack(side="right", padx=(0, 10))
 
         # --- Two-column body ---
         body = ttk.Frame(outer, style="TFrame")
@@ -360,17 +377,142 @@ class BitVaultGUI:
         action = data.get("after_action", "Do nothing")
         self.after_action_var.set(action if action in AFTER_ACTIONS else "Do nothing")
         self.only_success_var.set(bool(data.get("only_if_success", True)))
+        self._metadata_prompt_dismissed = bool(data.get("metadata_prompt_dismissed", False))
+        self._update_metadata_status()
 
     def _save_settings(self) -> None:
         data = {
             "keep_awake": bool(self.keep_awake_var.get()),
             "after_action": self.after_action_var.get(),
             "only_if_success": bool(self.only_success_var.get()),
+            "metadata_prompt_dismissed": bool(self._metadata_prompt_dismissed),
         }
         try:
             SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
         except OSError:
             pass
+
+    # ------------------------------------------------------------ metadata
+    def _update_metadata_status(self) -> None:
+        if not hasattr(self, "metadata_status"):
+            return
+        if self.cfg is None:
+            self.metadata_status.set("")
+            return
+        if load_tmdb_api_key(self.cfg):
+            self.metadata_status.set("Metadata: TMDB + TVmaze ready")
+        elif self.cfg.metadata.tvmaze_fallback:
+            self.metadata_status.set("Metadata: TVmaze only (no TMDB key)")
+        else:
+            self.metadata_status.set("Metadata: not configured")
+
+    def _maybe_prompt_metadata_setup(self) -> None:
+        if self.cfg is None or load_tmdb_api_key(self.cfg):
+            return
+        if self._metadata_prompt_dismissed:
+            return
+        self._open_api_dialog(first_run=True)
+
+    def _open_api_dialog(self, first_run: bool = False) -> bool:
+        """Show API key setup + documentation. Returns True if a TMDB key was saved."""
+        if self.cfg is None:
+            return False
+        existing = load_tmdb_api_key(self.cfg)
+        dlg = tk.Toplevel(self.root)
+        dlg.title(f"{APP_NAME} — API keys & help")
+        dlg.configure(bg=BG)
+        dlg.geometry("820x650")
+        dlg.minsize(700, 560)
+        try:
+            dlg.transient(self.root)
+            if ICON_ICO.exists():
+                dlg.iconbitmap(str(ICON_ICO))
+        except Exception:  # noqa: BLE001
+            pass
+        dlg.grab_set()
+        result = {"saved": False}
+        outer = ttk.Frame(dlg, style="TFrame", padding=18)
+        outer.pack(fill="both", expand=True)
+        tk.Label(outer, text="Online metadata & API keys", bg=BG, fg="#FFFFFF",
+                 font=("Segoe UI", 16, "bold"), anchor="w").pack(fill="x")
+        tk.Label(outer, text="BitVault can look up titles, years and overviews so you only "
+                             "have to put the name of a movie or TV show in the source folder.",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
+                 wraplength=760).pack(fill="x", pady=(4, 10))
+
+        docs = tk.Text(outer, height=17, wrap="word", bg=BG_PANEL, fg=FG,
+                       font=("Segoe UI", 9), relief="flat", padx=12, pady=10,
+                       selectbackground="#164E63", insertbackground=CYAN)
+        docs.pack(fill="both", expand=True)
+        docs.insert("end", "1. TV shows — TVmaze (no account or API key needed)\n")
+        docs.insert("end", "   TV show lookups work immediately with the free TVmaze API.\n\n")
+        docs.insert("end", "2. Movies & richer TV data — TMDB (free API key)\n")
+        docs.insert("end", "   a. Create a free account at https://www.themoviedb.org/signup\n")
+        docs.insert("end", "   b. Open https://www.themoviedb.org/settings/api\n")
+        docs.insert("end", "   c. Request an API key (choose Developer / personal use)\n")
+        docs.insert("end", "   d. Copy the 'API Key (v3 auth)' or 'Read Access Token (v4 auth)'\n")
+        docs.insert("end", "   e. Paste it below and click 'Save & continue'\n\n")
+        docs.insert("end", "How BitVault uses the key\n")
+        docs.insert("end", "   • New movie lookups need TMDB. TV shows use TMDB when a key is set,\n")
+        docs.insert("end", "     otherwise TVmaze automatically.\n")
+        docs.insert("end", "   • The key is stored only on this computer in secrets.json\n")
+        docs.insert("end", "     (ignored by Git; it is never committed or uploaded).\n")
+        docs.insert("end", "   • Results are cached locally in metadata_cache.db for 30 days.\n")
+        docs.insert("end", "   • You can also set the environment variable BITVAULT_TMDB_API_KEY.\n\n")
+        docs.insert("end", "Attribution: This product uses the TMDB API but is not endorsed or "
+                           "certified by TMDB. TV data is provided by TVmaze.\n")
+        docs.configure(state="disabled")
+
+        key_frame = ttk.Frame(outer, style="TFrame")
+        key_frame.pack(fill="x", pady=(12, 4))
+        ttk.Label(key_frame, text="TMDB API key or read access token:",
+                  style="TLabel").pack(anchor="w")
+        key_var = tk.StringVar(value=existing)
+        entry_row = ttk.Frame(key_frame, style="TFrame")
+        entry_row.pack(fill="x", pady=(4, 0))
+        key_entry = ttk.Entry(entry_row, textvariable=key_var, show="•", width=66)
+        key_entry.pack(side="left", fill="x", expand=True)
+        show_var = tk.BooleanVar(value=False)
+
+        def toggle_show() -> None:
+            key_entry.configure(show="" if show_var.get() else "•")
+
+        ttk.Checkbutton(entry_row, text="Show", variable=show_var,
+                        command=toggle_show).pack(side="left", padx=(8, 0))
+
+        btns = ttk.Frame(outer, style="TFrame")
+        btns.pack(fill="x", pady=(10, 0))
+
+        def open_page() -> None:
+            webbrowser.open("https://www.themoviedb.org/settings/api")
+
+        def save_and_close() -> None:
+            key = key_var.get().strip()
+            save_tmdb_api_key(self.cfg.metadata.secrets_file, key)
+            self.cfg.metadata.tmdb_api_key = key
+            self._metadata_prompt_dismissed = True
+            self._save_settings()
+            self._update_metadata_status()
+            result["saved"] = bool(key)
+            self._append_log("TMDB API key saved locally (secrets.json)."
+                             if key else "TMDB API key cleared.")
+            dlg.destroy()
+
+        def tv_only() -> None:
+            if not existing:
+                self._metadata_prompt_dismissed = True
+                self._save_settings()
+                self._append_log("Continuing without a TMDB key: movie lookups disabled, "
+                                 "TV lookups use TVmaze.")
+            dlg.destroy()
+
+        ttk.Button(btns, text="Open TMDB API settings", command=open_page).pack(side="left")
+        ttk.Button(btns, text="TVmaze only (no key)", command=tv_only).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="Save & continue", style="Accent.TButton",
+                   command=save_and_close).pack(side="right")
+        dlg.protocol("WM_DELETE_WINDOW", tv_only)
+        self.root.wait_window(dlg)
+        return result["saved"]
 
     # ------------------------------------------------------- search index
     def _start_index_scan(self) -> None:
@@ -397,13 +539,33 @@ class BitVaultGUI:
                     "type": "TV show", "source": key, "show": scfg.show,
                     "target": label,
                     "info": f"configured ({scfg.strategy})",
-                    "resolved": True,
+                    "resolved": True, "can_lookup": False,
                     "search": f"{key} {scfg.show} series tv show".lower(),
                     "sort": (0, scfg.show.lower()),
+                })
+            unconfigured = scan_unconfigured_series(self.cfg)
+            unconfigured_names = {u["source_folder"].lower() for u in unconfigured}
+            for u in unconfigured:
+                results.append({
+                    "iid": f"tvnew:{u['source_folder']}", "kind": "tvnew",
+                    "source_folder": u["source_folder"],
+                    "strategy": u["strategy"],
+                    "max_episode": u["max_episode"],
+                    "type": "TV show (new)", "source": u["display"],
+                    "show": u["source_folder"],
+                    "target": "look up title & year online",
+                    "info": f"new TV show ({u['strategy']}, {u['max_episode']} episodes)",
+                    "resolved": True, "can_lookup": True,
+                    "search": f"{u['source_folder']} new tv show series".lower(),
+                    "sort": (0, u["source_folder"].lower()),
                 })
             movie_entries = scan_movie_entries(self.cfg)
             movies_root = self.cfg.paths.movies_dest
             for e in movie_entries:
+                top_part = e.parts[0].lower() if e.parts else ""
+                if top_part in unconfigured_names:
+                    continue
+                can_lookup = False
                 if e.target is not None:
                     try:
                         target = str(e.target.target_path.relative_to(movies_root))
@@ -411,15 +573,19 @@ class BitVaultGUI:
                         target = str(e.target.target_path)
                     show = e.target.plex_folder.name
                     resolved = True
+                    info = e.info
                 else:
                     target = "-"
                     show = Path(e.display).stem
                     resolved = False
+                    can_lookup = (e.info == "no matching Plex folder found")
+                    info = ("new movie — title & year are looked up online"
+                            if can_lookup else e.info)
                 results.append({
                     "iid": f"movie:{e.entry_id}", "kind": "movie",
                     "movie_id": e.entry_id, "type": "Movie", "source": e.display,
-                    "show": show, "target": target, "info": e.info,
-                    "resolved": resolved,
+                    "show": show, "target": target, "info": info,
+                    "resolved": resolved, "can_lookup": can_lookup,
                     "search": f"{e.display} {show} {target} {e.info} movie film".lower(),
                     "sort": (1, e.display.lower()),
                 })
@@ -440,7 +606,7 @@ class BitVaultGUI:
             self.result_by_iid[r["iid"]] = r
             info = r["info"]
             tags = ()
-            if r["kind"] == "movie" and not r["resolved"]:
+            if r["kind"] == "movie" and not r["resolved"] and not r.get("can_lookup"):
                 info = "⚠ " + info
                 tags = ("warn",)
             self.results_tree.insert("", "end", iid=r["iid"], tags=tags,
@@ -448,7 +614,7 @@ class BitVaultGUI:
                                              r["target"], info))
         if self.results:
             movies = len([r for r in self.results if r["kind"] == "movie"])
-            shows = len([r for r in self.results if r["kind"] == "series"])
+            shows = len([r for r in self.results if r["kind"] in ("series", "tvnew")])
             self.index_status.set(f"{movies} movies, {shows} TV shows — {len(filtered)} result(s)")
 
     def _add_selected_result(self) -> None:
@@ -462,11 +628,15 @@ class BitVaultGUI:
         res = self.result_by_iid.get(sel[0])
         if res is None:
             return
-        if res["kind"] == "movie" and not res.get("resolved"):
+        kind = res["kind"]
+        if kind == "movie" and not res.get("resolved") and not res.get("can_lookup"):
             messagebox.showinfo(
                 "Cannot add automatically",
                 f"This movie has no unique Plex destination:\n{res['info']}\n\n"
                 "The movie was not added to the queue.")
+            return
+        if kind == "tvnew" or (kind == "movie" and not res.get("resolved")):
+            self._start_metadata_lookup(res)
             return
         mode = "dry-run" if self.mode_var.get().startswith("Preview") else "run"
         item = {
@@ -489,6 +659,202 @@ class BitVaultGUI:
         self._refresh_tree()
         self._append_log(f"Added to queue: {res['type']} '{res['show']}' "
                          f"[{res['source']}] — {'dry-run' if mode == 'dry-run' else 'run'}")
+
+    # ------------------------------------------------------- metadata lookup
+    def _start_metadata_lookup(self, res: dict) -> None:
+        if self.cfg is None:
+            return
+        if res["iid"] in self._metadata_inflight:
+            return
+        self._metadata_inflight.add(res["iid"])
+        self._append_log(f"Looking up metadata online for '{res['show']}'...")
+        threading.Thread(target=self._metadata_lookup_worker, args=(res,), daemon=True).start()
+
+    def _metadata_lookup_worker(self, res: dict) -> None:
+        client = None
+        kind = res["kind"]
+        try:
+            client = MetadataClient(self.cfg)
+            if kind == "movie":
+                parts = res["movie_id"].split("/")
+                name = parts[-2] if len(parts) >= 2 else Path(parts[-1]).stem
+                query, year = query_from_name(name)
+                cands = client.search_movie(query, year)
+                self.ui_queue.put(("metadata_ready", res, cands, query, {}, None))
+            else:
+                query, year = query_from_name(res["source_folder"])
+                cands = client.search_tv(query, year)
+                layouts: dict = {}
+                for c in cands[:3]:
+                    lengths, note = derive_season_lengths(
+                        client, c, int(res.get("max_episode") or 1))
+                    layouts[(c.provider, c.id)] = (lengths, note)
+                self.ui_queue.put(("metadata_ready", res, cands, query, layouts, None))
+        except MetadataKeyMissing as exc:
+            self.ui_queue.put(("metadata_ready", res, [], "", {}, ("key_missing", str(exc))))
+        except MetadataError as exc:
+            self.ui_queue.put(("metadata_ready", res, [], "", {}, ("error", str(exc))))
+        except Exception as exc:  # noqa: BLE001
+            self.ui_queue.put(("metadata_ready", res, [], "", {}, ("error", str(exc))))
+        finally:
+            if client is not None:
+                client.close()
+
+    def _handle_metadata_ready(self, msg) -> None:
+        _, res, cands, query, layouts, err = msg
+        self._metadata_inflight.discard(res["iid"])
+        if err:
+            etype, emsg = err
+            self._append_log(f"Metadata lookup failed: {emsg}")
+            if etype == "key_missing":
+                saved = self._open_api_dialog(first_run=False)
+                if saved:
+                    self._start_metadata_lookup(res)
+                else:
+                    messagebox.showinfo(
+                        "Metadata API key needed",
+                        "This lookup needs a TMDB API key. Click 'API keys & help' "
+                        "in the top-right corner to add one.")
+            else:
+                messagebox.showerror("Metadata lookup failed", emsg)
+            return
+        if not cands:
+            messagebox.showinfo(
+                "No matches",
+                f"No metadata matches were found for '{query}'. Check the folder name "
+                "or add the title/year manually in config.toml.")
+            return
+        chosen = self._choose_metadata_candidate(res["kind"], query, cands)
+        if chosen is None:
+            return
+        mode = "dry-run" if self.mode_var.get().startswith("Preview") else "run"
+        if res["kind"] == "movie":
+            item = {
+                "id": uuid.uuid4().hex, "kind": "movie", "movie_id": res["movie_id"],
+                "mode": mode, "status": "waiting", "processed": 0, "total": None,
+                "action": "", "source": res["source"], "show": chosen.display_name,
+                "metadata_title": chosen.title, "metadata_year": chosen.year,
+                "metadata_provider": chosen.provider,
+            }
+            item_source = res["source"]
+            self.items.append(item)
+            self._save_queue()
+            self._refresh_tree()
+            self._append_log(
+                f"Added new movie to queue: '{chosen.display_name}' "
+                f"(via {chosen.provider}) [{item_source}] — "
+                f"{'dry-run' if mode == 'dry-run' else 'run'}")
+        else:
+            lengths, note = layouts.get((chosen.provider, chosen.id),
+                                        ([int(res.get("max_episode") or 1)], ""))
+            show_name = sanitize_title_for_path(chosen.title)
+            if chosen.year:
+                show_name += f" ({chosen.year})"
+            series_def = {
+                "source_folder": res["source_folder"],
+                "show": show_name,
+                "strategy": res["strategy"],
+                "min_episode_minutes": 15.0,
+                "max_episode_minutes": 60.0,
+                "skip_disc_labels": ["bonus"],
+                "backup_existing": False,
+                "prefer_surround_audio": False,
+                "season_lengths": [int(x) for x in lengths],
+            }
+            item = {
+                "id": uuid.uuid4().hex, "kind": "series", "series_def": series_def,
+                "mode": mode, "status": "waiting", "processed": 0, "total": None,
+                "action": "", "source": res["source"], "show": show_name,
+                "metadata_provider": chosen.provider,
+            }
+            self.items.append(item)
+            self._save_queue()
+            self._refresh_tree()
+            self._append_log(
+                f"Added new TV show to queue: '{show_name}' "
+                f"({res['strategy']}, seasons {series_def['season_lengths']}, "
+                f"via {chosen.provider}) [{res['source']}] — "
+                f"{'dry-run' if mode == 'dry-run' else 'run'}")
+            if note:
+                self._append_log(f"  note: {note}")
+
+    def _choose_metadata_candidate(self, kind: str, query: str, cands: list):
+        dlg = tk.Toplevel(self.root)
+        dlg.title(f"{APP_NAME} — Choose metadata match")
+        dlg.configure(bg=BG)
+        dlg.geometry("860x600")
+        dlg.minsize(720, 520)
+        try:
+            dlg.transient(self.root)
+            if ICON_ICO.exists():
+                dlg.iconbitmap(str(ICON_ICO))
+        except Exception:  # noqa: BLE001
+            pass
+        dlg.grab_set()
+        result: dict = {"candidate": None}
+        outer = ttk.Frame(dlg, style="TFrame", padding=16)
+        outer.pack(fill="both", expand=True)
+        label_kind = "movie" if kind == "movie" else "TV show"
+        tk.Label(outer, text=f"Choose the correct {label_kind} for “{query}”",
+                 bg=BG, fg="#FFFFFF", font=("Segoe UI", 14, "bold"),
+                 anchor="w").pack(fill="x")
+        tk.Label(outer, text="If none of these is correct, cancel and rename the source folder "
+                             "to a clearer title, then refresh the library.",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+                 wraplength=810, justify="left").pack(fill="x", pady=(4, 8))
+        cols = ("title", "year", "original", "provider", "match")
+        tree = ttk.Treeview(outer, columns=cols, show="headings", height=9,
+                            selectmode="browse")
+        heads = {"title": "Title", "year": "Year", "original": "Original title",
+                 "provider": "Source", "match": "Match"}
+        widths = {"title": 260, "year": 65, "original": 260, "provider": 90, "match": 75}
+        for c in cols:
+            tree.heading(c, text=heads[c])
+            tree.column(c, width=widths[c], anchor="w", sticky="w")
+        tree.pack(fill="both", expand=True)
+        overview = tk.Text(outer, height=6, wrap="word", bg=BG_PANEL, fg=FG,
+                           font=("Segoe UI", 9), relief="flat", padx=10, pady=8,
+                           state="disabled", selectbackground="#164E63")
+        overview.pack(fill="x", pady=(8, 0))
+        by_iid: dict[str, object] = {}
+        for idx, cand in enumerate(cands):
+            iid = str(idx)
+            by_iid[iid] = cand
+            provider = "TMDB" if cand.provider == "tmdb" else "TVmaze"
+            tree.insert("", "end", iid=iid,
+                        values=(cand.title, cand.year or "", cand.original_title or "",
+                                provider, f"{cand.score * 100:.0f}%"))
+
+        def show_overview(_event=None) -> None:
+            sel = tree.selection()
+            overview.configure(state="normal")
+            overview.delete("1.0", "end")
+            if sel:
+                cand = by_iid.get(sel[0])
+                if cand is not None:
+                    overview.insert("end", cand.overview or "(no overview available)")
+            overview.configure(state="disabled")
+
+        def choose(_event=None) -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            result["candidate"] = by_iid.get(sel[0])
+            dlg.destroy()
+
+        tree.bind("<<TreeviewSelect>>", show_overview)
+        tree.bind("<Double-1>", choose)
+        if cands:
+            tree.selection_set("0")
+            show_overview()
+        btns = ttk.Frame(outer, style="TFrame")
+        btns.pack(fill="x", pady=(10, 0))
+        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="right")
+        ttk.Button(btns, text="Use selected match", style="Accent.TButton",
+                   command=choose).pack(side="right", padx=(0, 8))
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        self.root.wait_window(dlg)
+        return result["candidate"]
 
     # ---------------------------------------------------------------- queue
     def _load_queue(self) -> list[dict]:
@@ -682,17 +1048,31 @@ class BitVaultGUI:
                                           f"({'dry-run' if dry else 'run'}) ==="))
                 try:
                     if kind == "movie":
+                        metadata = None
+                        if item.get("metadata_title"):
+                            metadata = {"title": item.get("metadata_title"),
+                                        "year": item.get("metadata_year")}
                         ok = run_movie_entry(
                             self.cfg, item["movie_id"], dry_run=dry, hb=self.hb,
                             ffprobe=self.ffprobe, state=state,
                             log=self._thread_log, progress=self._thread_progress,
-                            should_stop=self.stop_event.is_set, keep_awake=False)
+                            should_stop=self.stop_event.is_set, keep_awake=False,
+                            metadata=metadata)
                     else:
-                        scfg = self.cfg.series.get(item.get("key", ""))
-                        if scfg is None:
-                            self._thread_log(f"ERROR: show '{item.get('key')}' no longer exists in config.toml")
-                            ok = False
+                        series_def = item.get("series_def")
+                        scfg = None
+                        ok = False
+                        if series_def:
+                            try:
+                                scfg = SeriesConfig(**series_def)
+                            except Exception as exc:  # noqa: BLE001
+                                self._thread_log(f"ERROR: invalid stored series definition: {exc}")
+                                scfg = None
                         else:
+                            scfg = self.cfg.series.get(item.get("key", ""))
+                            if scfg is None:
+                                self._thread_log(f"ERROR: show '{item.get('key')}' no longer exists in config.toml")
+                        if scfg is not None:
                             ok = run_job(
                                 self.cfg, scfg, dry_run=dry, hb=self.hb,
                                 ffprobe=self.ffprobe, state=state,
@@ -741,6 +1121,8 @@ class BitVaultGUI:
                     self.index_loading = False
                     self.index_status.set("Error while scanning the library")
                     self._append_log(f"ERROR while scanning library: {msg[1]}")
+                elif kind == "metadata_ready":
+                    self._handle_metadata_ready(msg)
                 elif kind == "status":
                     _, item_id, status, action, total, processed = msg
                     it = next((x for x in self.items if x["id"] == item_id), None)
