@@ -28,6 +28,17 @@ from .transfer import atomic_copy, permanent_delete, verify_size
 
 ProgressCB = Callable[[dict], None] | None
 StopCB = Callable[[], bool] | None
+PauseCB = Callable[[], bool] | None
+
+
+def _wait_while_paused(should_pause: PauseCB,
+                       should_stop: StopCB = None) -> bool:
+    """Block while should_pause() is true; return True if stop was requested."""
+    while should_pause is not None and should_pause():
+        if should_stop is not None and should_stop():
+            return True
+        time.sleep(0.5)
+    return False
 
 FILE_EXTS = {".mkv", ".mp4", ".m2ts", ".avi", ".mov", ".ts", ".wmv", ".m4v"}
 
@@ -161,6 +172,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                log=print, max_discs: int | None = None,
                progress: ProgressCB = None,
                should_stop: StopCB = None,
+               should_pause: PauseCB = None,
                only_discs: set[int] | None = None,
                cache: MediaCache | None = None) -> bool:
     def emit(**kw) -> None:
@@ -262,6 +274,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
     if dry_run:
         auto_aborted_dry: set = set()
         for i, disc in enumerate(discs):
+            if _wait_while_paused(should_pause, should_stop):
+                break
             if is_auto and disc.season in auto_aborted_dry:
                 log(f"\nDisc {disc.label}: skipped (earlier error in this season).")
                 continue
@@ -329,6 +343,10 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
     auto_aborted: set = set()
     try:
         for i, disc in enumerate(discs):
+            if _wait_while_paused(should_pause, should_stop):
+                stopped = True
+                log("Stop requested while paused; run stopped before the next disc starts.")
+                break
             if should_stop is not None and should_stop():
                 stopped = True
                 log("Stop requested; run stopped before the next disc starts.")
@@ -427,6 +445,10 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                     continue
                 pending.append(task)
 
+            if pending and _wait_while_paused(should_pause, should_stop):
+                stopped = True
+                log("Stop requested while paused; run stopped before new episodes are encoded.")
+                break
             if pending and should_stop is not None and should_stop():
                 stopped = True
                 log("Stop requested; run stopped before new episodes are encoded.")
@@ -656,6 +678,7 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                      log=print, max_discs: int | None = None,
                      progress: ProgressCB = None,
                      should_stop: StopCB = None,
+                     should_pause: PauseCB = None,
                      only_discs: set[int] | None = None,
                      cache: MediaCache | None = None) -> bool:
     def emit(**kw) -> None:
@@ -717,6 +740,8 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
 
     if dry_run:
         for i, disc in enumerate(discs):
+            if _wait_while_paused(should_pause, should_stop):
+                break
             if i in pre_skipped:
                 n = len(pre_skipped[i])
                 log(f"\nDisc {disc['label']}: skipped ({n} episode(s) already present as MKV).")
@@ -746,6 +771,10 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
         return all_ok
 
     for i, disc in enumerate(discs):
+        if _wait_while_paused(should_pause, should_stop):
+            stopped = True
+            log("Stop requested while paused; run stopped before the next disc starts.")
+            break
         if should_stop is not None and should_stop():
             stopped = True
             log("Stop requested; run stopped before the next disc starts.")
@@ -799,6 +828,10 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                 continue
             pending.append(task)
 
+        if pending and _wait_while_paused(should_pause, should_stop):
+            stopped = True
+            log("Stop requested while paused; run stopped before new episodes are encoded.")
+            break
         if pending and should_stop is not None and should_stop():
             stopped = True
             log("Stop requested; run stopped before new episodes are encoded.")

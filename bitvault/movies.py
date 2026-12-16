@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,16 @@ from .transfer import atomic_copy, permanent_delete, verify_size
 
 ProgressCB = Callable[[dict], None] | None
 StopCB = Callable[[], bool] | None
+PauseCB = Callable[[], bool] | None
+
+
+def _wait_while_paused(should_pause: PauseCB,
+                       should_stop: StopCB = None) -> bool:
+    while should_pause is not None and should_pause():
+        if should_stop is not None and should_stop():
+            return True
+        time.sleep(0.5)
+    return False
 
 VIDEO_EXTS = {".mp4", ".mkv", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".wmv"}
 SOURCE_EXTS = {".iso", ".mkv", ".mp4", ".m2ts", ".avi", ".mov", ".ts", ".wmv", ".m4v"}
@@ -258,7 +269,8 @@ def _choose_main_title(titles: list[dict], main_idx: int) -> dict | None:
 def run_movie_entry(cfg: Config, entry_id: str, *, dry_run: bool,
                     hb: str, ffprobe: str, state: StateStore,
                     log=print, progress: ProgressCB = None,
-                    should_stop: StopCB = None, keep_awake: bool = True,
+                    should_stop: StopCB = None,
+                    should_pause: PauseCB = None, keep_awake: bool = True,
                     metadata: dict | None = None) -> bool:
     """Run a movie job and keep the computer awake while it is working."""
     guard = AwakeGuard(keep_awake and not dry_run)
@@ -268,7 +280,7 @@ def run_movie_entry(cfg: Config, entry_id: str, *, dry_run: bool,
         return _run_movie_entry_impl(
             cfg, entry_id, dry_run=dry_run, hb=hb, ffprobe=ffprobe,
             state=state, log=log, progress=progress, should_stop=should_stop,
-            metadata=metadata)
+            should_pause=should_pause, metadata=metadata)
     finally:
         if guard.active:
             guard.stop()
@@ -279,6 +291,7 @@ def _run_movie_entry_impl(cfg: Config, entry_id: str, *, dry_run: bool,
                           hb: str, ffprobe: str, state: StateStore,
                           log=print, progress: ProgressCB = None,
                           should_stop: StopCB = None,
+                          should_pause: PauseCB = None,
                           metadata: dict | None = None) -> bool:
     def emit(**kw) -> None:
         if progress is not None:
@@ -317,6 +330,10 @@ def _run_movie_entry_impl(cfg: Config, entry_id: str, *, dry_run: bool,
              label=entry.display)
         emit(event="job_end", success=0, skipped=1, failures=0, stopped=False)
         return True
+    if _wait_while_paused(should_pause, should_stop):
+        log("Stop requested while paused before the movie starts.")
+        emit(event="job_end", success=0, skipped=0, failures=0, stopped=True)
+        return False
     if should_stop is not None and should_stop():
         log("Stop requested before the movie starts.")
         emit(event="job_end", success=0, skipped=0, failures=0, stopped=True)
@@ -358,6 +375,11 @@ def _run_movie_entry_impl(cfg: Config, entry_id: str, *, dry_run: bool,
              label=entry.display)
         emit(event="job_end", success=0, skipped=0, failures=0, stopped=False)
         return True
+
+    if _wait_while_paused(should_pause, should_stop):
+        log("Stop requested while paused before encoding.")
+        emit(event="job_end", success=0, skipped=0, failures=0, stopped=True)
+        return False
 
     work_dir = cfg.paths.work_dir / "work" / "Movies" / safe_name
     out_dir = work_dir / "out"

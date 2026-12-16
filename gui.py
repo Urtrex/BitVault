@@ -15,6 +15,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -385,6 +386,9 @@ class BitVaultGUI:
         self.start_btn = ttk.Button(ctrl, text="▶ Start queue", style="Accent.TButton",
                                     command=self._start_queue)
         self.start_btn.pack(side="left")
+        self.pause_btn = ttk.Button(ctrl, text="⏸ Pause", command=self._toggle_pause,
+                                    state="disabled")
+        self.pause_btn.pack(side="left", padx=(8, 0))
         self.stop_btn = ttk.Button(ctrl, text="■ Stop (after current task)", style="Stop.TButton",
                                    command=self._stop_queue, state="disabled")
         self.stop_btn.pack(side="left", padx=(8, 0))
@@ -1392,6 +1396,9 @@ class BitVaultGUI:
         self.start_btn.configure(
             state="disabled" if (self.running or self.lock_error) else "normal")
         self.stop_btn.configure(state="normal" if self.running else "disabled")
+        self.pause_btn.configure(state="normal" if self.running else "disabled")
+        if not self.running:
+            self.pause_btn.configure(text="⏸ Pause")
         state = "disabled" if self.running else "normal"
         for b in (self.remove_btn, self.up_btn, self.down_btn, self.clear_btn):
             b.configure(state=state)
@@ -1437,6 +1444,8 @@ class BitVaultGUI:
         self._save_settings()
         self.running = True
         self.stop_event.clear()
+        self.pause_event.clear()
+        self.pause_btn.configure(text="⏸ Pause")
         self._update_buttons()
         pending_ids = [it["id"] for it in self.items if it.get("status") == "waiting"]
         keep_awake = bool(self.keep_awake_var.get())
@@ -1455,6 +1464,20 @@ class BitVaultGUI:
         self._append_log("Stop requested: the queue will stop after the current task/episode.")
         self.stop_btn.configure(state="disabled")
 
+    def _toggle_pause(self) -> None:
+        if not self.running:
+            return
+        if self.pause_event.is_set():
+            self.pause_event.clear()
+            self.pause_btn.configure(text="⏸ Pause")
+            self._append_log("Resumed.")
+            self.current_var.set("Queue running")
+        else:
+            self.pause_event.set()
+            self.pause_btn.configure(text="▶ Resume")
+            self._append_log("Paused: waiting for the current step/episode to finish.")
+            self.current_var.set("Queue paused")
+
     def _process_queue(self, pending_ids: list[str], keep_awake: bool,
                        after_action: str, only_success: bool) -> None:
         state = None
@@ -1466,6 +1489,8 @@ class BitVaultGUI:
         try:
             state = StateStore(self.cfg.paths.state_db)
             for item_id in pending_ids:
+                while self.pause_event.is_set() and not self.stop_event.is_set():
+                    time.sleep(0.3)
                 if self.stop_event.is_set():
                     break
                 item = next((x for x in self.items if x["id"] == item_id), None)
@@ -1490,7 +1515,8 @@ class BitVaultGUI:
                             self.cfg, item["movie_id"], dry_run=dry, hb=self.hb,
                             ffprobe=self.ffprobe, state=state,
                             log=self._thread_log, progress=self._thread_progress,
-                            should_stop=self.stop_event.is_set, keep_awake=False,
+                            should_stop=self.stop_event.is_set,
+                            should_pause=self.pause_event.is_set, keep_awake=False,
                             metadata=metadata)
                     else:
                         series_def = item.get("series_def")
@@ -1511,7 +1537,8 @@ class BitVaultGUI:
                                 self.cfg, scfg, dry_run=dry, hb=self.hb,
                                 ffprobe=self.ffprobe, state=state,
                                 log=self._thread_log, progress=self._thread_progress,
-                                should_stop=self.stop_event.is_set, keep_awake=False)
+                                should_stop=self.stop_event.is_set,
+                                should_pause=self.pause_event.is_set, keep_awake=False)
                     status = "done" if ok else ("stopped" if self.stop_event.is_set() else "error")
                 except Exception as exc:  # noqa: BLE001
                     self._thread_log(f"UNEXPECTED ERROR: {exc}")
@@ -1660,6 +1687,8 @@ class BitVaultGUI:
                 elif kind == "worker_done":
                     self.running = False
                     self.current_id = None
+                    self.pause_event.clear()
+                    self.pause_btn.configure(text="⏸ Pause")
                     self._update_buttons()
                     self.current_var.set("Queue finished" if not self.stop_event.is_set()
                                          else "Queue stopped")
