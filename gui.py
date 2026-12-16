@@ -33,7 +33,12 @@ from bitvault.metadata import (
 )
 from bitvault.lock import LockError, SingleInstanceLock
 from bitvault.maintenance import startup_cleanup
-from bitvault.movies import run_movie_entry, scan_movie_entries
+from bitvault.movie_mappings import (
+    load_movie_mappings, normalize_entry_id, set_movie_mapping,
+)
+from bitvault.movies import (
+    find_movie_plex_files, resolve_movie, run_movie_entry, scan_movie_entries,
+)
 from bitvault.overrides import (
     discard_override, load_overrides, parse_assignment, save_overrides,
 )
@@ -128,6 +133,12 @@ class BitVaultGUI:
         self._logo_img = None
         self._metadata_inflight: set[str] = set()
         self._metadata_prompt_dismissed = False
+        self._bulk_lookup_queue: list[dict] = []
+        self._bulk_lookup_active = False
+        self._bulk_lookup_current: dict | None = None
+        self._bulk_lookup_total = 0
+        self._bulk_lookup_completed = 0
+        self._bulk_flow_state: dict | None = None
 
         self._setup_style()
         self._build_ui()
@@ -325,12 +336,19 @@ class BitVaultGUI:
                      values=[MODE_RUN, MODE_DRY]).pack(side="left", padx=(6, 10))
         ttk.Button(row3, text="Add to queue", style="Accent.TButton",
                    command=self._add_selected_result).pack(side="left")
-        ttk.Button(row3, text="Start all shows", command=self._start_all_shows).pack(
-            side="left", padx=(8, 0))
-        ttk.Button(row3, text="Mapping preview", command=self._open_mapping_preview).pack(
-            side="left", padx=(8, 0))
-        ttk.Button(row3, text="Series manager", command=self._open_series_manager).pack(
-            side="left", padx=(8, 0))
+
+        row4 = ttk.Frame(search_frame, style="Panel.TFrame")
+        row4.pack(fill="x", pady=(8, 0))
+        ttk.Label(row4, text="Queue all:", style="Panel.TLabel").pack(side="left")
+        ttk.Button(row4, text="Add all movies", command=self._add_all_movies).pack(
+            side="left", padx=(6, 0))
+        ttk.Button(row4, text="Start all shows", command=self._start_all_shows).pack(
+            side="left", padx=(6, 0))
+        ttk.Label(row4, text="Tools:", style="Panel.TLabel").pack(side="left", padx=(16, 0))
+        ttk.Button(row4, text="Mapping preview", command=self._open_mapping_preview).pack(
+            side="left", padx=(6, 0))
+        ttk.Button(row4, text="Series manager", command=self._open_series_manager).pack(
+            side="left", padx=(6, 0))
 
         # --- Queue ---
         q_frame = ttk.LabelFrame(left, text="2 · Queue", padding=10)
@@ -723,7 +741,8 @@ class BitVaultGUI:
                     target = "-"
                     show = Path(e.display).stem
                     resolved = False
-                    can_lookup = (e.info == "no matching Plex folder found")
+                    can_lookup = e.info in (
+                        "no matching Plex folder found", "Plex folder has no video file")
                     info = ("new movie — title & year are looked up online"
                             if can_lookup else e.info)
                 results.append({
@@ -775,11 +794,8 @@ class BitVaultGUI:
             return
         kind = res["kind"]
         if kind == "movie" and not res.get("resolved") and not res.get("can_lookup"):
-            messagebox.showinfo(
-                "Cannot add automatically",
-                f"This movie has no unique Plex destination:\n{res['info']}\n\n"
-                "The movie was not added to the queue.")
-            return
+            if not self._map_unresolved_movie(res):
+                return
         if kind == "tvnew" or (kind == "movie" and not res.get("resolved")):
             self._start_metadata_lookup(res)
             return
@@ -804,6 +820,431 @@ class BitVaultGUI:
         self._refresh_tree()
         self._append_log(f"Added to queue: {res['type']} '{res['show']}' "
                          f"[{res['source']}] — {'dry-run' if mode == 'dry-run' else 'run'}")
+
+    def _apply_movie_resolution(self, res: dict, entry) -> None:
+        if self.cfg is None or entry is None or entry.target is None:
+            return
+        movies_root = self.cfg.paths.movies_dest
+        try:
+            target_rel = str(entry.target.target_path.relative_to(movies_root))
+        except ValueError:
+            target_rel = str(entry.target.target_path)
+        res["resolved"] = True
+        res["show"] = entry.target.plex_folder.name
+        res["target"] = target_rel
+        res["info"] = entry.info
+        res["search"] = (
+            f"{res.get('source', '')} {res.get('show', '')} {target_rel} "
+            f"{entry.info} movie film").lower()
+
+    def _filter_unmapped_plex_candidates(self, entry_id: str,
+                                         candidates: list[Path]) -> list[Path]:
+        if self.cfg is None:
+            return candidates
+        mappings = load_movie_mappings(self.cfg)
+        own_key = normalize_entry_id(entry_id).casefold()
+        used: set[str] = set()
+        for key, value in mappings.items():
+            if normalize_entry_id(key).casefold() == own_key:
+                continue
+            if not isinstance(value, dict):
+                continue
+            if str(value.get("mode") or "").strip().lower() not in ("replace", "file"):
+                continue
+            rel = str(value.get("plex_file") or "").strip().replace("\\", "/")
+            if not rel:
+                continue
+            raw = Path(rel)
+            if raw.is_absolute():
+                target = raw
+            else:
+                parts = [part for part in rel.split("/") if part not in ("", ".")]
+                target = self.cfg.paths.movies_dest.joinpath(*parts)
+            used.add(str(target).casefold())
+        return [path for path in candidates if str(path).casefold() not in used]
+
+    def _map_unresolved_movie(self, res: dict) -> bool:
+        """Let the user map an unresolved movie to one existing Plex file, or ignore it."""
+        if self.cfg is None:
+            return False
+        entry_id = str(res.get("movie_id") or "")
+        if not entry_id:
+            return False
+        candidates = find_movie_plex_files(self.cfg, entry_id)
+        candidates = self._filter_unmapped_plex_candidates(entry_id, candidates)
+        if not candidates:
+            messagebox.showinfo(
+                "Resolve movie mapping",
+                f"No Plex video files were found for this movie:\n{res.get('source', '')}\n\n"
+                f"{res.get('info', '')}")
+            return False
+        choice = self._choose_movie_plex_file(res, candidates)
+        if choice is None:
+            return False
+        if choice == "__ignore__":
+            set_movie_mapping(self.cfg, entry_id, "ignore")
+            self._remove_movie_result(res)
+            self._append_log(
+                f"Ignored movie source (bonus/not a movie): {res.get('source', '')}")
+            return False
+        plex_file: Path = choice
+        try:
+            rel = plex_file.relative_to(self.cfg.paths.movies_dest).as_posix()
+        except ValueError:
+            rel = str(plex_file).replace("\\", "/")
+        set_movie_mapping(self.cfg, entry_id, "replace", rel)
+        entry = resolve_movie(self.cfg, entry_id)
+        if entry is None or entry.target is None:
+            detail = entry.info if entry is not None else "source not found"
+            messagebox.showerror(
+                "Resolve movie mapping",
+                f"Could not resolve the movie after saving the mapping:\n{detail}")
+            return False
+        self._apply_movie_resolution(res, entry)
+        self._refresh_results()
+        self._append_log(
+            f"Mapped movie '{res.get('source', '')}' to replace '{plex_file.name}' "
+            f"(manual mapping saved).")
+        return True
+
+    def _remove_movie_result(self, res: dict, refresh: bool = True) -> None:
+        iid = res.get("iid")
+        self.results = [r for r in self.results if r.get("iid") != iid]
+        self.result_by_iid.pop(iid, None)
+        if refresh:
+            self._refresh_results()
+
+    def _choose_movie_plex_file(self, res: dict, candidates: list[Path],
+                                step_text: str | None = None,
+                                cancel_label: str = "Cancel"):
+        dlg = tk.Toplevel(self.root)
+        dlg.title(f"{APP_NAME} - Resolve movie mapping")
+        dlg.configure(bg=BG)
+        dlg.geometry("1000x560")
+        dlg.minsize(820, 480)
+        try:
+            dlg.transient(self.root)
+            if ICON_ICO.exists():
+                dlg.iconbitmap(str(ICON_ICO))
+        except Exception:  # noqa: BLE001
+            pass
+        dlg.grab_set()
+        result: dict = {"choice": None}
+        outer = ttk.Frame(dlg, style="TFrame", padding=16)
+        outer.pack(fill="both", expand=True)
+        if step_text:
+            tk.Label(outer, text=step_text, bg=BG, fg=CYAN,
+                     font=("Segoe UI", 10, "bold"), anchor="w",
+                     justify="left", wraplength=940).pack(fill="x", pady=(0, 2))
+        tk.Label(outer, text="Which existing Plex file belongs to this movie?",
+                 bg=BG, fg="#FFFFFF", font=("Segoe UI", 14, "bold"),
+                 anchor="w").pack(fill="x")
+        tk.Label(outer,
+                 text=("Source: " + str(res.get("source", ""))) + "\n" +
+                      "Choose the file that should be replaced by the new MKV. "
+                      "Other files in the folder stay untouched. Use 'Ignore / bonus' "
+                      "for bonus discs or sources that are not a movie.",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+                 justify="left", wraplength=940).pack(fill="x", pady=(4, 8))
+        tk.Label(outer, text="Plex warning: " + str(res.get("info", "")),
+                 bg=BG, fg=GOLD, font=("Segoe UI", 9), anchor="w",
+                 justify="left", wraplength=940).pack(fill="x", pady=(0, 8))
+        cols = ("file", "folder", "size", "path")
+        tree = ttk.Treeview(outer, columns=cols, show="headings", height=10,
+                            selectmode="browse")
+        heads = {"file": "Existing Plex file", "folder": "Plex folder",
+                 "size": "Size", "path": "Full path"}
+        widths = {"file": 300, "folder": 210, "size": 80, "path": 330}
+        for c in cols:
+            tree.heading(c, text=heads[c])
+            tree.column(c, width=widths[c], anchor="w", stretch=(c == "path"))
+        tree.pack(fill="both", expand=True)
+        by_iid: dict[str, Path] = {}
+        for idx, path in enumerate(candidates):
+            iid = str(idx)
+            by_iid[iid] = path
+            try:
+                size = path.stat().st_size
+                if size >= 1024 ** 3:
+                    size_text = f"{size / (1024 ** 3):.2f} GB"
+                else:
+                    size_text = f"{size / (1024 ** 2):.0f} MB"
+            except OSError:
+                size_text = ""
+            tree.insert("", "end", iid=iid,
+                        values=(path.name, path.parent.name, size_text, str(path)))
+        btns = ttk.Frame(outer, style="TFrame")
+        btns.pack(fill="x", pady=(10, 0))
+
+        def use_selected(_event=None) -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            chosen = by_iid.get(sel[0])
+            if chosen is not None:
+                result["choice"] = chosen
+                dlg.destroy()
+
+        def ignore_source() -> None:
+            result["choice"] = "__ignore__"
+            dlg.destroy()
+
+        btn_cancel = ttk.Button(btns, text=cancel_label, command=dlg.destroy)
+        btn_use = ttk.Button(btns, text="Use selected Plex file", style="Accent.TButton",
+                             command=use_selected, state="disabled")
+        btn_ignore = ttk.Button(btns, text="Ignore / bonus", command=ignore_source)
+        btn_cancel.pack(side="right")
+        btn_use.pack(side="right", padx=(0, 8))
+        btn_ignore.pack(side="left")
+
+        def update_use_state(_event=None) -> None:
+            btn_use.configure(state="normal" if tree.selection() else "disabled")
+
+        tree.bind("<<TreeviewSelect>>", update_use_state)
+        tree.bind("<Double-1>", use_selected)
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        self.root.wait_window(dlg)
+        return result["choice"]
+
+    @staticmethod
+    def _build_movie_queue_item(res: dict, mode: str) -> dict:
+        return {
+            "id": uuid.uuid4().hex,
+            "kind": "movie",
+            "movie_id": res["movie_id"],
+            "mode": mode,
+            "status": "waiting",
+            "processed": 0,
+            "total": None,
+            "action": "",
+            "source": res["source"],
+            "show": res["show"],
+        }
+
+    def _append_movie_to_queue(self, res: dict, mode: str,
+                               existing_movie_ids: set) -> bool:
+        mid = res.get("movie_id")
+        if not mid or mid in existing_movie_ids:
+            return False
+        self.items.append(self._build_movie_queue_item(res, mode))
+        existing_movie_ids.add(mid)
+        return True
+
+    def _show_bulk_add_summary(self) -> None:
+        state = getattr(self, "_bulk_flow_state", None)
+        if not state:
+            return
+        mode_text = "dry-run" if state.get("mode") == "dry-run" else "run"
+        mapped = int(state.get("mapped") or 0)
+        ignored = int(state.get("ignored") or 0)
+        skipped_queued = int(state.get("skipped_queued") or 0)
+        skipped_existing_mkv = int(state.get("skipped_existing_mkv") or 0)
+        lookup_skipped = int(state.get("lookup_skipped") or 0)
+        unresolved = list(state.get("unresolved") or [])
+        added = int(state.get("added") or 0)
+        self._append_log(
+            f"Add all movies finished: queued {added}, mapped {mapped}, ignored {ignored}, "
+            f"already queued {skipped_queued}, already MKV {skipped_existing_mkv}, "
+            f"new movies skipped {lookup_skipped}, unresolved {len(unresolved)}."
+        )
+        message = [f"Queued {added} movie(s) in {mode_text} mode."]
+        if mapped:
+            message.append(f"Mapped {mapped} movie(s) to an existing Plex file.")
+        if ignored:
+            message.append(f"Ignored {ignored} source(s) as bonus/not a movie.")
+        if skipped_queued:
+            message.append(f"Skipped {skipped_queued} movie(s): already in the queue.")
+        if skipped_existing_mkv:
+            message.append(
+                f"Skipped {skipped_existing_mkv} movie(s): already present as MKV in Plex.")
+        if lookup_skipped:
+            message.append(
+                f"Skipped {lookup_skipped} new movie(s) that were not matched.")
+        if unresolved:
+            message.append(
+                f"Skipped {len(unresolved)} movie(s) without a usable Plex destination; "
+                "see the live log for details.")
+        if state.get("stopped"):
+            message.append(
+                "Stopped asking early. Click 'Add all movies' again to handle the "
+                "remaining movies.")
+        if added:
+            message.append(
+                "Review or reorder the queue, then click 'Start queue' when ready.")
+        messagebox.showinfo("Add all movies", "\n".join(message))
+
+    def _complete_bulk_lookup(self, *, added: bool,
+                              stop_remaining: bool = False) -> None:
+        if not getattr(self, "_bulk_lookup_active", False):
+            return
+        state = getattr(self, "_bulk_flow_state", None)
+        if state is not None:
+            if added:
+                state["added"] = int(state.get("added") or 0) + 1
+            else:
+                state["lookup_skipped"] = int(state.get("lookup_skipped") or 0) + 1
+        self._bulk_lookup_current = None
+        self._bulk_lookup_completed = int(
+            getattr(self, "_bulk_lookup_completed", 0) or 0) + 1
+        if stop_remaining:
+            if state is not None:
+                state["lookup_skipped"] = int(
+                    state.get("lookup_skipped") or 0) + len(self._bulk_lookup_queue)
+                state["stopped"] = True
+            self._bulk_lookup_queue.clear()
+        if self._bulk_lookup_queue:
+            res = self._bulk_lookup_queue.pop(0)
+            self._bulk_lookup_current = res
+            self._start_metadata_lookup(res)
+            return
+        self._bulk_lookup_active = False
+        self._show_bulk_add_summary()
+
+    def _add_all_movies(self) -> None:
+        """Queue all movies, asking the user to resolve ambiguous sources along the way."""
+        if self.cfg is None:
+            messagebox.showerror("Configuration", self.cfg_error or "No configuration")
+            return
+        if self.index_loading:
+            messagebox.showinfo(
+                "Add all movies",
+                "The library scan is still running. Wait until it has finished, then try again.")
+            return
+        if getattr(self, "_bulk_lookup_active", False):
+            messagebox.showinfo(
+                "Add all movies",
+                "BitVault is still matching new movies. Finish or cancel that first.")
+            return
+        movie_results = [r for r in self.results if r.get("kind") == "movie"]
+        if not movie_results:
+            messagebox.showinfo(
+                "Add all movies",
+                "No movies were found in the latest library scan. Click Refresh to scan again.")
+            return
+        mode = "dry-run" if self.mode_var.get().startswith("Preview") else "run"
+        existing_movie_ids = {
+            it.get("movie_id") for it in self.items
+            if it.get("kind") == "movie" and it.get("movie_id")
+        }
+        state: dict = {
+            "mode": mode,
+            "added": 0,
+            "skipped_queued": 0,
+            "skipped_existing_mkv": 0,
+            "ignored": 0,
+            "mapped": 0,
+            "unresolved": [],
+            "lookup_total": 0,
+            "lookup_skipped": 0,
+            "stopped": False,
+        }
+        self._bulk_flow_state = state
+        mapping_items: list[dict] = []
+        lookup_items: list[dict] = []
+        for res in movie_results:
+            mid = res.get("movie_id")
+            if not res.get("resolved"):
+                if res.get("can_lookup"):
+                    if not mid or mid in existing_movie_ids:
+                        state["skipped_queued"] += 1
+                    else:
+                        lookup_items.append(res)
+                else:
+                    mapping_items.append(res)
+                continue
+            if res.get("info") == "already exists as MKV in Plex":
+                state["skipped_existing_mkv"] += 1
+                continue
+            if self._append_movie_to_queue(res, mode, existing_movie_ids):
+                state["added"] += 1
+            else:
+                state["skipped_queued"] += 1
+
+        # Ask one clear question per unresolved movie that has Plex candidate files.
+        stopped = False
+        mapping_changed_results = False
+        total_map = len(mapping_items)
+        for idx, res in enumerate(mapping_items, 1):
+            entry_id = str(res.get("movie_id") or "")
+            candidates = find_movie_plex_files(self.cfg, entry_id) if entry_id else []
+            candidates = self._filter_unmapped_plex_candidates(entry_id, candidates)
+            if not candidates:
+                state["unresolved"].append(
+                    f"{res.get('source', '')} ({res.get('info', '')})")
+                continue
+            step_text = (
+                f"Movie {idx} of {total_map} - answer to add all movies to the queue.\n"
+                f"{res.get('source', '')}"
+            )
+            choice = self._choose_movie_plex_file(
+                res, candidates, step_text=step_text, cancel_label="Stop asking")
+            if choice is None:
+                stopped = True
+                state["stopped"] = True
+                break
+            if choice == "__ignore__":
+                set_movie_mapping(self.cfg, entry_id, "ignore")
+                self._remove_movie_result(res, refresh=False)
+                mapping_changed_results = True
+                state["ignored"] += 1
+                self._append_log(
+                    f"Ignored movie source (bonus/not a movie): {res.get('source', '')}")
+                continue
+            plex_file: Path = choice
+            try:
+                rel = plex_file.relative_to(self.cfg.paths.movies_dest).as_posix()
+            except ValueError:
+                rel = str(plex_file).replace("\\", "/")
+            set_movie_mapping(self.cfg, entry_id, "replace", rel)
+            entry = resolve_movie(self.cfg, entry_id)
+            if entry is None or entry.target is None:
+                detail = entry.info if entry is not None else "source not found"
+                state["unresolved"].append(
+                    f"{res.get('source', '')} ({detail})")
+                continue
+            self._apply_movie_resolution(res, entry)
+            mapping_changed_results = True
+            state["mapped"] += 1
+            self._append_log(
+                f"Mapped movie '{res.get('source', '')}' to replace '{plex_file.name}' "
+                f"(manual mapping saved).")
+            if res.get("info") == "already exists as MKV in Plex":
+                state["skipped_existing_mkv"] += 1
+                continue
+            if self._append_movie_to_queue(res, mode, existing_movie_ids):
+                state["added"] += 1
+            else:
+                state["skipped_queued"] += 1
+
+        if mapping_changed_results:
+            self._refresh_results()
+        if state["added"] or mapping_changed_results or state["ignored"]:
+            self._save_queue()
+            self._refresh_tree()
+        for unresolved in state["unresolved"]:
+            self._append_log(f"  Movie needs manual Plex match: {unresolved}")
+        self._append_log(
+            f"Add all movies: queued {state['added']} movie(s) "
+            f"({'dry-run' if mode == 'dry-run' else 'run'}), "
+            f"mapped {state['mapped']}, ignored {state['ignored']}, "
+            f"skipped {state['skipped_queued']} already queued, "
+            f"{state['skipped_existing_mkv']} already MKV in Plex, "
+            f"{len(lookup_items)} new movie(s) to look up."
+        )
+        if stopped or not lookup_items:
+            if stopped:
+                state["lookup_skipped"] = int(state.get("lookup_skipped") or 0) + len(lookup_items)
+            self._show_bulk_add_summary()
+            return
+        state["lookup_total"] = len(lookup_items)
+        self._bulk_lookup_active = True
+        self._bulk_lookup_total = len(lookup_items)
+        self._bulk_lookup_completed = 0
+        self._bulk_lookup_queue = list(lookup_items[1:])
+        self._bulk_lookup_current = lookup_items[0]
+        self._append_log(
+            f"Add all movies: asking online metadata for {len(lookup_items)} new movie(s)...")
+        self._start_metadata_lookup(lookup_items[0])
 
     def _start_all_shows(self) -> None:
         """Queue every configured TV show (if not already queued) and start the queue."""
@@ -1635,13 +2076,17 @@ class BitVaultGUI:
     def _handle_metadata_ready(self, msg) -> None:
         _, res, cands, query, layouts, err = msg
         self._metadata_inflight.discard(res["iid"])
+        is_bulk = bool(getattr(self, "_bulk_lookup_active", False)
+                       and getattr(self, "_bulk_lookup_current", None) is res)
         if err:
             etype, emsg = err
             self._append_log(f"Metadata lookup failed: {emsg}")
+            retry = False
             if etype == "key_missing":
                 saved = self._open_api_dialog(first_run=False)
                 if saved:
                     self._start_metadata_lookup(res)
+                    retry = True
                 else:
                     messagebox.showinfo(
                         "Metadata API key needed",
@@ -1649,17 +2094,36 @@ class BitVaultGUI:
                         "in the top-right corner to add one.")
             else:
                 messagebox.showerror("Metadata lookup failed", emsg)
+            if is_bulk and not retry:
+                self._complete_bulk_lookup(
+                    added=False, stop_remaining=(etype == "key_missing"))
             return
         if not cands:
             messagebox.showinfo(
                 "No matches",
                 f"No metadata matches were found for '{query}'. Check the folder name "
                 "or add the title/year manually in config.toml.")
+            if is_bulk:
+                self._complete_bulk_lookup(added=False, stop_remaining=False)
             return
-        chosen = self._choose_metadata_candidate(res["kind"], query, cands)
+        step_text = None
+        cancel_label = "Cancel"
+        if is_bulk:
+            step = int(getattr(self, "_bulk_lookup_completed", 0) or 0) + 1
+            total = int(getattr(self, "_bulk_lookup_total", 0) or step)
+            step_text = f"New movie lookup {step} of {total}"
+            cancel_label = "Stop asking"
+        chosen = self._choose_metadata_candidate(
+            res["kind"], query, cands, step_text=step_text, cancel_label=cancel_label)
         if chosen is None:
+            if is_bulk:
+                self._complete_bulk_lookup(added=False, stop_remaining=True)
             return
-        mode = "dry-run" if self.mode_var.get().startswith("Preview") else "run"
+        state = getattr(self, "_bulk_flow_state", None)
+        if is_bulk and state:
+            mode = str(state.get("mode") or "run")
+        else:
+            mode = "dry-run" if self.mode_var.get().startswith("Preview") else "run"
         if res["kind"] == "movie":
             item = {
                 "id": uuid.uuid4().hex, "kind": "movie", "movie_id": res["movie_id"],
@@ -1674,8 +2138,10 @@ class BitVaultGUI:
             self._refresh_tree()
             self._append_log(
                 f"Added new movie to queue: '{chosen.display_name}' "
-                f"(via {chosen.provider}) [{item_source}] — "
+                f"(via {chosen.provider}) [{item_source}] - "
                 f"{'dry-run' if mode == 'dry-run' else 'run'}")
+            if is_bulk:
+                self._complete_bulk_lookup(added=True)
         else:
             lengths, note = layouts.get((chosen.provider, chosen.id),
                                         ([int(res.get("max_episode") or 1)], ""))
@@ -1705,12 +2171,14 @@ class BitVaultGUI:
             self._append_log(
                 f"Added new TV show to queue: '{show_name}' "
                 f"({res['strategy']}, seasons {series_def['season_lengths']}, "
-                f"via {chosen.provider}) [{res['source']}] — "
+                f"via {chosen.provider}) [{res['source']}] - "
                 f"{'dry-run' if mode == 'dry-run' else 'run'}")
             if note:
                 self._append_log(f"  note: {note}")
 
-    def _choose_metadata_candidate(self, kind: str, query: str, cands: list):
+    def _choose_metadata_candidate(self, kind: str, query: str, cands: list,
+                                   step_text: str | None = None,
+                                   cancel_label: str = "Cancel"):
         dlg = tk.Toplevel(self.root)
         dlg.title(f"{APP_NAME} — Choose metadata match")
         dlg.configure(bg=BG)
@@ -1726,6 +2194,9 @@ class BitVaultGUI:
         result: dict = {"candidate": None}
         outer = ttk.Frame(dlg, style="TFrame", padding=16)
         outer.pack(fill="both", expand=True)
+        if step_text:
+            tk.Label(outer, text=step_text, bg=BG, fg=CYAN,
+                     font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", pady=(0, 2))
         label_kind = "movie" if kind == "movie" else "TV show"
         tk.Label(outer, text=f"Choose the correct {label_kind} for “{query}”",
                  bg=BG, fg="#FFFFFF", font=("Segoe UI", 14, "bold"),
@@ -1781,7 +2252,7 @@ class BitVaultGUI:
             show_overview()
         btns = ttk.Frame(outer, style="TFrame")
         btns.pack(fill="x", pady=(10, 0))
-        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="right")
+        ttk.Button(btns, text=cancel_label, command=dlg.destroy).pack(side="right")
         ttk.Button(btns, text="Use selected match", style="Accent.TButton",
                    command=choose).pack(side="right", padx=(0, 8))
         dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)

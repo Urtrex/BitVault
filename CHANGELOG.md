@@ -13,3 +13,4 @@
 - Documentaries destination (`destination = 'docs'`) and `files_boxset` strategy.
 - JSON/HTML job reports, startup temp/backup cleanup and configurable copy prefetch.
 - MIT license, contributing guide, changelog, issue templates and CI workflow.
+- Queue all movies button, manual mapping for multi-file Plex movie folders, ignore bonus sources, and metadata fallback for empty Plex folders.

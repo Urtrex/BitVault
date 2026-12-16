@@ -15,6 +15,7 @@ from .config import Config
 from .handbrake import run_encode
 from .hbscan import scan_titles
 from .metadata import sanitize_title_for_path
+from .movie_mappings import get_movie_mapping, load_movie_mappings
 from .power import AwakeGuard
 from .probe import verify_output
 from .state import StateStore
@@ -116,8 +117,8 @@ def build_plex_index(cfg: Config) -> dict[str, list[PlexFolder]]:
     return idx
 
 
-def _resolve_target(cfg: Config, parts: list[str], source_hint: str,
-                    plex_index: dict[str, list[PlexFolder]]) -> tuple[MovieTarget | None, str]:
+def _find_plex_folder(parts: list[str],
+                      plex_index: dict[str, list[PlexFolder]]) -> tuple[PlexFolder | None, str]:
     candidates = [_norm_alias(p) for p in reversed(parts) if p]
     candidates = [c for c in candidates if c]
     match: PlexFolder | None = None
@@ -152,6 +153,46 @@ def _resolve_target(cfg: Config, parts: list[str], source_hint: str,
             match = best[1]
     if match is None:
         return None, "no matching Plex folder found"
+    return match, ""
+
+
+def _mapped_target(cfg: Config, mapping: dict | None) -> tuple[MovieTarget | None, str, bool]:
+    """Return (target, info, handled) for a saved manual movie mapping."""
+    if not isinstance(mapping, dict):
+        return None, "", False
+    mode = str(mapping.get("mode") or "").strip().lower()
+    if mode in ("ignore", "skip", "bonus"):
+        return None, "ignored", True
+    if mode not in ("replace", "file"):
+        return None, "", False
+    rel = str(mapping.get("plex_file") or "").strip().replace("\\", "/")
+    if not rel:
+        return None, "invalid movie mapping (missing plex_file)", True
+    raw_path = Path(rel)
+    if raw_path.is_absolute():
+        plex_file = raw_path
+    else:
+        rel_parts = [part for part in rel.split("/") if part not in ("", ".")]
+        if any(part == ".." for part in rel_parts):
+            return None, f"invalid movie mapping path: {rel}", True
+        plex_file = cfg.paths.movies_dest.joinpath(*rel_parts)
+    if not plex_file.is_file():
+        return None, f"mapped Plex file not found: {rel}", True
+    plex_folder = plex_file.parent
+    if plex_file.suffix.lower() == ".mkv":
+        return MovieTarget(plex_folder, None, plex_file, None, existing=True), \
+            "already exists as MKV in Plex", True
+    target_path = plex_file.with_suffix(".mkv")
+    backup_path = cfg.paths.backup_dir / "Movies" / plex_folder.name / plex_file.name
+    return MovieTarget(plex_folder, plex_file, target_path, backup_path), \
+        f"replaces {plex_file.name} (manual mapping)", True
+
+
+def _resolve_target(cfg: Config, parts: list[str], source_hint: str,
+                    plex_index: dict[str, list[PlexFolder]]) -> tuple[MovieTarget | None, str]:
+    match, err = _find_plex_folder(parts, plex_index)
+    if match is None:
+        return None, err or "no matching Plex folder found"
     files = match.files
     if not files:
         return None, "Plex folder has no video file"
@@ -178,6 +219,17 @@ def _resolve_target(cfg: Config, parts: list[str], source_hint: str,
     target_path = old.with_suffix(".mkv")
     backup_path = cfg.paths.backup_dir / "Movies" / match.name / old.name
     return MovieTarget(match.path, old, target_path, backup_path), f"replaces {old.name}"
+
+
+def find_movie_plex_files(cfg: Config, entry_id: str) -> list[Path]:
+    """Return all Plex video files in the folder matched to a movie source entry."""
+    rel = Path(*entry_id.replace("\\", "/").split("/"))
+    src = cfg.paths.source_root / rel
+    parts = list(rel.parts) if src.is_dir() else list(rel.parts[:-1])
+    match, _err = _find_plex_folder(parts, build_plex_index(cfg))
+    if match is None:
+        return []
+    return list(match.files)
 
 
 def _walk_source(top: Path, rel_parts: list[str], depth: int,
@@ -208,6 +260,7 @@ def scan_movie_entries(cfg: Config) -> list[MovieEntry]:
     series_dirs = {k.lower() for k in cfg.series.keys()}
     ignore = {n.lower() for n in cfg.ignore_source_folders} | series_dirs
     plex_index = build_plex_index(cfg)
+    mappings = load_movie_mappings(cfg)
     entries: list[MovieEntry] = []
     for top in sorted(root.iterdir(), key=lambda p: p.name.lower()):
         if not top.is_dir():
@@ -228,7 +281,17 @@ def scan_movie_entries(cfg: Config) -> list[MovieEntry]:
             is_dir = src.is_dir()
             if is_dir:
                 display += " (Blu-ray folder)"
-            target, info = _resolve_target(cfg, parts, display, plex_index)
+            mapping = get_movie_mapping(mappings, entry_id)
+            handled = False
+            target: MovieTarget | None = None
+            info = ""
+            if mapping:
+                mode = str(mapping.get("mode") or "").strip().lower()
+                if mode in ("ignore", "skip", "bonus"):
+                    continue
+                target, info, handled = _mapped_target(cfg, mapping)
+            if not handled:
+                target, info = _resolve_target(cfg, parts, display, plex_index)
             entries.append(MovieEntry(entry_id=entry_id, source=src, is_dir=is_dir,
                                       display=display, parts=parts, target=target,
                                       info=info))
@@ -249,6 +312,15 @@ def resolve_movie(cfg: Config, entry_id: str) -> MovieEntry | None:
         return None
     parts = list(rel.parts) if is_dir else list(rel.parts[:-1])
     display = str(rel) + (" (Blu-ray folder)" if is_dir else "")
+    mapping = get_movie_mapping(load_movie_mappings(cfg), entry_id)
+    if mapping:
+        mode = str(mapping.get("mode") or "").strip().lower()
+        if mode in ("ignore", "skip", "bonus"):
+            return None
+        target, info, handled = _mapped_target(cfg, mapping)
+        if handled:
+            return MovieEntry(entry_id=entry_id, source=src, is_dir=is_dir,
+                              display=display, parts=parts, target=target, info=info)
     plex_index = build_plex_index(cfg)
     target, info = _resolve_target(cfg, parts, display, plex_index)
     return MovieEntry(entry_id=entry_id, source=src, is_dir=is_dir,

@@ -5,6 +5,7 @@ metadata_cache.db
 cache.db
 cache.db-*
 mapping_overrides.json
+movie_mappings.json
 bitvault.lock
 queue.json
 ui_settings.json
