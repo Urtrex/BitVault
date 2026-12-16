@@ -485,7 +485,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                 for task in pending:
                     res = results[id(task)]
                     if not res.ok:
-                        log(f"  [FAIL] {task.target.name}: {'; '.join(res.errors)}")
+                        log(f"  [FAIL] {task.target.name}: {'; '.join(res.errors)}"
+                            f" (log: {res.log_path})")
                         state.record_failure(disc.local_copy,
                                              int(task.title.get("Index", 0)),
                                              task.target, "; ".join(res.errors))
@@ -493,7 +494,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                         disc_error = True
                         all_ok = False
                         emit(event="episode", status="fail", target=task.target.name,
-                             label=disc.label, units=task.ep_end - task.ep_start + 1)
+                             label=disc.label, units=task.ep_end - task.ep_start + 1,
+                             error="; ".join(res.errors), log=str(res.log_path))
                         continue
                     try:
                         for old_path, backup_path in zip(
@@ -538,7 +540,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                         emit(event="episode", status="ok", target=task.target.name,
                              label=disc.label, units=task.ep_end - task.ep_start + 1)
                     except Exception as exc:  # noqa: BLE001
-                        log(f"  [FAIL] processing {task.target.name}: {exc}")
+                        log(f"  [FAIL] processing {task.target.name}: {exc}"
+                            f" (log: {res.log_path})")
                         state.record_failure(disc.local_copy,
                                              int(task.title.get("Index", 0)),
                                              task.target, str(exc))
@@ -546,7 +549,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                         disc_error = True
                         all_ok = False
                         emit(event="episode", status="fail", target=task.target.name,
-                             label=disc.label, units=task.ep_end - task.ep_start + 1)
+                             label=disc.label, units=task.ep_end - task.ep_start + 1,
+                             error=str(exc), log=str(res.log_path))
 
             freed = permanent_delete(work_root / _safe(disc.label))
             if freed:
@@ -869,7 +873,8 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
             for task in pending:
                 res = results[id(task)]
                 if not res.ok:
-                    log(f"  [FAIL] {task.target.name}: {'; '.join(res.errors)}")
+                    log(f"  [FAIL] {task.target.name}: {'; '.join(res.errors)}"
+                        f" (log: {res.log_path})")
                     state.record_failure(task.source_path or disc["folder"],
                                          int(task.title.get("Index", 1)),
                                          task.target, "; ".join(res.errors))
@@ -877,7 +882,8 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                     disc_error = True
                     all_ok = False
                     emit(event="episode", status="fail", target=task.target.name,
-                         label=disc["label"], units=task.ep_end - task.ep_start + 1)
+                         label=disc["label"], units=task.ep_end - task.ep_start + 1,
+                         error="; ".join(res.errors), log=str(res.log_path))
                     continue
                 try:
                     local_size = res.out_path.stat().st_size
@@ -909,7 +915,8 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                     emit(event="episode", status="ok", target=task.target.name,
                          label=disc["label"], units=task.ep_end - task.ep_start + 1)
                 except Exception as exc:  # noqa: BLE001
-                    log(f"  [FAIL] processing {task.target.name}: {exc}")
+                    log(f"  [FAIL] processing {task.target.name}: {exc}"
+                        f" (log: {res.log_path})")
                     state.record_failure(task.source_path or disc["folder"],
                                          int(task.title.get("Index", 1)),
                                          task.target, str(exc))
@@ -917,7 +924,8 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                     disc_error = True
                     all_ok = False
                     emit(event="episode", status="fail", target=task.target.name,
-                         label=disc["label"], units=task.ep_end - task.ep_start + 1)
+                         label=disc["label"], units=task.ep_end - task.ep_start + 1,
+                         error=str(exc), log=str(res.log_path))
         freed = permanent_delete(work_root / _safe(disc["label"]))
         if freed:
             log(f"  temporary copies permanently deleted ({freed / (1024 * 1024):.1f} MB).")

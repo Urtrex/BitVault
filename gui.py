@@ -339,6 +339,14 @@ class BitVaultGUI:
         self.down_btn.pack(side="left", padx=(6, 0))
         self.clear_btn = ttk.Button(qbtns, text="Clear finished", command=self._clear_done)
         self.clear_btn.pack(side="left", padx=(6, 0))
+        self.mode_btn = ttk.Button(qbtns, text="Toggle mode",
+                                    command=self._toggle_selected_mode)
+        self.mode_btn.pack(side="left", padx=(6, 0))
+        self.retry_btn = ttk.Button(qbtns, text="Retry failed", command=self._retry_failed)
+        self.retry_btn.pack(side="left", padx=(6, 0))
+        self.log_btn = ttk.Button(qbtns, text="Open log", command=self._open_selected_log)
+        self.log_btn.pack(side="left", padx=(6, 0))
+        self.tree.bind("<Double-1>", lambda _e: self._open_selected_log())
 
         # --- Run options ---
         opt_frame = ttk.LabelFrame(right, text="Run options", padding=10)
@@ -1336,14 +1344,122 @@ class BitVaultGUI:
         return None
 
     def _remove_selected(self) -> None:
-        if self.running:
-            return
         it = self._selected_item()
-        if not it or it.get("status") == "running":
+        if not it or it.get("status") == "running" or it.get("id") == self.current_id:
             return
         self.items = [x for x in self.items if x["id"] != it["id"]]
         self._save_queue()
         self._refresh_tree()
+        self._append_log(f"Removed from queue: {it.get('show', it.get('source', ''))}")
+
+    def _toggle_selected_mode(self) -> None:
+        it = self._selected_item()
+        if not it or it.get("status") == "running" or it.get("id") == self.current_id:
+            return
+        new_mode = "run" if it.get("mode") == "dry-run" else "dry-run"
+        it["mode"] = new_mode
+        it["processed"] = 0
+        it["total"] = None
+        it["eta_seconds"] = None
+        it["speed"] = None
+        it["action"] = f"Mode changed to {'dry-run' if new_mode == 'dry-run' else 'run'}"
+        self._save_queue()
+        self._refresh_tree(select_id=it["id"])
+        self._append_log(f"Queue item '{it.get('show', '')}' mode changed to {new_mode}.")
+
+    def _retry_failed(self) -> None:
+        if self.cfg is None:
+            messagebox.showerror("Retry failed", self.cfg_error or "No configuration")
+            return
+        try:
+            state = StateStore(self.cfg.paths.state_db)
+            try:
+                failures = state.list_failures(500)
+            finally:
+                state.close()
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Retry failed", str(exc))
+            return
+        show_map = {scfg.show.lower(): key for key, scfg in self.cfg.series.items()}
+        failed_keys: set[str] = set()
+        for failure in failures:
+            try:
+                rel = Path(str(failure.get("target") or "")).relative_to(
+                    self.cfg.paths.series_dest)
+                if rel.parts:
+                    key = show_map.get(rel.parts[0].lower())
+                    if key:
+                        failed_keys.add(key)
+                        continue
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                rel = Path(str(failure.get("source") or "")).relative_to(
+                    self.cfg.paths.source_root)
+                if rel.parts:
+                    for key in self.cfg.series:
+                        if key.lower() == rel.parts[0].lower():
+                            failed_keys.add(key)
+            except Exception:  # noqa: BLE001
+                pass
+        retried = 0
+        for it in self.items:
+            if it.get("status") == "error":
+                it["status"] = "waiting"
+                it["processed"] = 0
+                it["total"] = None
+                it["eta_seconds"] = None
+                it["speed"] = None
+                it["action"] = "Retrying failed task"
+                retried += 1
+        represented = {it.get("key") for it in self.items
+                       if it.get("kind") == "series"
+                       and it.get("status") in ("waiting", "running", "done")}
+        added = 0
+        for key in sorted(failed_keys):
+            if key in represented:
+                continue
+            scfg = self.cfg.series.get(key)
+            if scfg is None:
+                continue
+            self.items.append({
+                "id": uuid.uuid4().hex, "kind": "series", "key": key,
+                "mode": "run", "status": "waiting", "processed": 0, "total": None,
+                "eta_seconds": None, "speed": None, "action": "Retry failed task",
+                "source": key, "show": scfg.show,
+            })
+            added += 1
+        if not retried and not added:
+            messagebox.showinfo(
+                "Retry failed",
+                f"No retryable failed tasks found ({len(failures)} failure record(s) "
+                f"in state.db).")
+            return
+        self._save_queue()
+        self._refresh_tree()
+        self._append_log(f"Retry failed: reset {retried} failed queue item(s), "
+                         f"added {added} show(s) from failures table "
+                         f"({len(failures)} record(s)). Press Start queue to retry.")
+
+    def _open_selected_log(self) -> None:
+        it = self._selected_item()
+        if not it:
+            return
+        log_path = it.get("last_log")
+        target = Path(str(log_path)) if log_path else None
+        if target is None or not target.exists():
+            if self.cfg is not None:
+                folder = self.cfg.paths.log_dir / str(it.get("show") or "")
+                if folder.exists():
+                    target = folder
+        if target is None or not target.exists():
+            messagebox.showinfo("Open log",
+                                "No encode log is recorded for this task yet.")
+            return
+        try:
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Open log", str(exc))
 
     def _move(self, delta: int) -> None:
         if self.running:
@@ -1400,8 +1516,10 @@ class BitVaultGUI:
         if not self.running:
             self.pause_btn.configure(text="⏸ Pause")
         state = "disabled" if self.running else "normal"
-        for b in (self.remove_btn, self.up_btn, self.down_btn, self.clear_btn):
+        for b in (self.up_btn, self.down_btn, self.clear_btn, self.retry_btn):
             b.configure(state=state)
+        for b in (self.remove_btn, self.mode_btn, self.log_btn):
+            b.configure(state="normal")
 
     # -------------------------------------------------------------- logging
     def _append_log(self, line: str) -> None:
@@ -1648,14 +1766,24 @@ class BitVaultGUI:
                         it["started_at"] = datetime.now().timestamp()
                         it["eta_seconds"] = None
                         it["speed"] = None
+                        it["last_log"] = None
+                        it["last_error"] = None
                         self.progress["value"] = 0
                         self.progress_var.set(f"0 / {it['total']}")
                     elif etype == "disc_start":
                         it["action"] = f"Disc {ev.get('label')} ({ev.get('index')}/{ev.get('count')})"
                     elif etype == "episode":
+                        if ev.get("log"):
+                            it["last_log"] = str(ev.get("log"))
+                        if ev.get("error"):
+                            it["last_error"] = str(ev.get("error"))
                         it["processed"] = (int(it.get("processed") or 0)
                                            + int(ev.get("units", 1)))
-                        it["action"] = f"{str(ev.get('status', '')).upper()}: {ev.get('target', '')}"
+                        action_text = (f"{str(ev.get('status', '')).upper()}: "
+                                       f"{ev.get('target', '')}")
+                        if ev.get("error"):
+                            action_text += f" — {ev.get('error')}"
+                        it["action"] = action_text
                         total = it.get("total") or 0
                         processed = int(it.get("processed") or 0)
                         started = it.get("started_at")
