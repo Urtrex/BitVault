@@ -28,6 +28,7 @@ from bitvault.metadata import (
     load_tmdb_api_key, query_from_name, sanitize_title_for_path,
     save_tmdb_api_key, scan_unconfigured_series, test_tmdb_key,
 )
+from bitvault.lock import LockError, SingleInstanceLock
 from bitvault.movies import run_movie_entry, scan_movie_entries
 from bitvault.overrides import (
     discard_override, load_overrides, parse_assignment, save_overrides,
@@ -91,9 +92,20 @@ class BitVaultGUI:
         except Exception as exc:  # noqa: BLE001
             self.cfg_error = str(exc)
 
+        self.instance_lock: SingleInstanceLock | None = None
+        self.lock_error: str | None = None
+        if self.cfg is not None:
+            lock = SingleInstanceLock(self.cfg.base_dir / "bitvault.lock")
+            try:
+                lock.acquire()
+                self.instance_lock = lock
+            except LockError as exc:
+                self.lock_error = str(exc)
+
         self.items: list[dict] = self._load_queue()
         self.ui_queue: queue.Queue = queue.Queue()
         self.stop_event = threading.Event()
+        self.pause_event = threading.Event()
         self.worker: threading.Thread | None = None
         self.running = False
         self.current_id: str | None = None
@@ -112,6 +124,11 @@ class BitVaultGUI:
         self.root.after(100, self._poll_ui)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._set_window_icon()
+        if self.lock_error:
+            self._append_log(self.lock_error)
+            self.index_status.set("Another BitVault instance is running")
+            self.root.after(250, lambda: messagebox.showerror(
+                "Already running", self.lock_error or "Another BitVault instance is running."))
         if self.cfg_error:
             self._append_log(f"CONFIGURATION ERROR: {self.cfg_error}")
             self._append_log("Check config.toml and the tool paths.")
@@ -722,6 +739,9 @@ class BitVaultGUI:
         if self.cfg is None:
             messagebox.showerror("Configuration", self.cfg_error or "No configuration")
             return
+        if self.lock_error:
+            messagebox.showerror("Already running", self.lock_error)
+            return
         if self.running:
             return
         mode = "dry-run" if self.mode_var.get().startswith("Preview") else "run"
@@ -1310,6 +1330,9 @@ class BitVaultGUI:
         if self.cfg is None:
             messagebox.showerror("Configuration", self.cfg_error or "No configuration")
             return
+        if self.lock_error:
+            messagebox.showerror("Already running", self.lock_error)
+            return
         if not any(it.get("status") == "waiting" for it in self.items):
             messagebox.showinfo("Queue", "There are no waiting tasks in the queue.")
             return
@@ -1539,6 +1562,13 @@ class BitVaultGUI:
             pass
         self.root.after(100, self._poll_ui)
 
+    def _release_lock(self) -> None:
+        if self.instance_lock is not None:
+            try:
+                self.instance_lock.release()
+            finally:
+                self.instance_lock = None
+
     def _on_close(self) -> None:
         if self.running:
             messagebox.showinfo("Busy", "The queue is still running. Click 'Stop' first "
@@ -1546,6 +1576,7 @@ class BitVaultGUI:
             return
         self._save_settings()
         self._save_queue()
+        self._release_lock()
         self.root.destroy()
 
 
@@ -1556,13 +1587,16 @@ def main() -> int:
         pass
     root = tk.Tk()
     app = BitVaultGUI(root)
-    if "--self-test" in sys.argv:
-        root.update()
-        root.after(200, root.destroy)
+    try:
+        if "--self-test" in sys.argv:
+            root.update()
+            root.after(200, root.destroy)
+            root.mainloop()
+            return 0
         root.mainloop()
         return 0
-    root.mainloop()
-    return 0
+    finally:
+        app._release_lock()
 
 
 if __name__ == "__main__":

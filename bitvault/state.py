@@ -68,5 +68,20 @@ class StateStore:
         )
         self.conn.commit()
 
+    def list_failures(self, limit: int = 200) -> list[dict]:
+        cur = self.conn.execute(
+            "SELECT id, source, title_index, target, error, created_at "
+            "FROM failures ORDER BY id DESC LIMIT ?", (int(limit),))
+        rows = cur.fetchall()
+        return [
+            {"id": r[0], "source": r[1], "title_index": r[2], "target": r[3],
+             "error": r[4], "created_at": r[5]}
+            for r in rows
+        ]
+
+    def clear_failures(self) -> None:
+        self.conn.execute("DELETE FROM failures")
+        self.conn.commit()
+
     def close(self) -> None:
         self.conn.close()

@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from bitvault.config import load_config
+from bitvault.lock import LockError, SingleInstanceLock
 from bitvault.pipeline import run_job
 from bitvault.state import StateStore
 from bitvault.tools import check_tools, resolve_tool
@@ -54,6 +55,19 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     cfg = load_config(args.config)
+    lock = SingleInstanceLock(cfg.base_dir / "bitvault.lock")
+    try:
+        lock.acquire()
+    except LockError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    try:
+        return _run(args, cfg, only_discs)
+    finally:
+        lock.release()
+
+
+def _run(args, cfg, only_discs: set[int] | None) -> int:
     try:
         hb = resolve_tool(cfg.tools.handbrakecli, "HandBrakeCLI.exe")
         ffprobe = resolve_tool(cfg.tools.ffprobe, "ffprobe.exe")
