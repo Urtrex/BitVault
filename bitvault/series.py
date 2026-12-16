@@ -239,6 +239,15 @@ def _discover_auto_discs(cfg: Config, scfg: SeriesConfig,
     return discs
 
 
+DURATION_TOLERANCE = 21.0  # seconds; source scan vs existing Plex duration difference
+
+
+def _files_for_season(dest_index: DestShowIndex, season: int | None) -> list[DestFile]:
+    if season is None:
+        return list(dest_index.files)
+    return [f for f in dest_index.files if f.season == season]
+
+
 def prepare_auto_state(discs: list[DiscJob], dest_index: DestShowIndex,
                        match_by_duration: bool = False) -> dict:
     """Build per-season (or whole-show) queues of destination episodes for disc_auto."""
@@ -249,20 +258,21 @@ def prepare_auto_state(discs: list[DiscJob], dest_index: DestShowIndex,
             state[None] = {"files": list(dest_index.files), "matched": set(),
                            "match": True}
         for s in sorted(x for x in seasons if x is not None):
-            files = [f for f in dest_index.files if f.season == s]
+            files = _files_for_season(dest_index, s)
             if not files:
                 raise PlanningError(
                     f"Source season {s} has no matching episodes in the Plex library.")
             state[s] = {"files": files, "matched": set(), "match": True}
         return state
     if None in seasons:
-        state[None] = {"units": build_cumulative(dest_index.season_max), "pos": 0}
+        state[None] = {"units": build_cumulative(dest_index.season_max),
+                       "files": list(dest_index.files)}
     for s in sorted(x for x in seasons if x is not None):
         if s not in dest_index.season_max:
             raise PlanningError(
                 f"Source season {s} has no matching season in the Plex library.")
         state[s] = {"units": [(s, e) for e in range(1, dest_index.season_max[s] + 1)],
-                    "pos": 0}
+                    "files": _files_for_season(dest_index, s)}
     return state
 
 
@@ -272,7 +282,7 @@ def auto_remaining(state: dict) -> int:
         if g.get("match"):
             total += len(g["files"]) - len(g["matched"])
         else:
-            total += len(g["units"]) - int(g["pos"])
+            total += len(g["units"])
     return total
 
 
@@ -306,63 +316,25 @@ def _make_auto_task(title: dict, dur: float, season: int, ep_start: int,
                        old_path=old_path, backup_path=backup_path, action=action)
 
 
-def plan_auto_disc_tasks(disc: DiscJob, titles: list[dict],
-                         dest_index: DestShowIndex, auto_state: dict,
-                         backup_show_root: Path, scfg: SeriesConfig,
-                         show_dir: Path,
-                         dest_durations: dict[Path, float] | None = None,
-                         match_by_duration: bool = False) -> list[EpisodeTask]:
-    """Map a disc's episode titles to destination episodes.
-
-    Default: sequential mapping using duration-based episode units.
-    With match_by_duration=True: titles are matched to existing Plex files by
-    duration, and extra/bonus titles that match no destination file are skipped.
-    """
-    cands = select_candidates(titles, scfg)
-    group = auto_state.get(disc.season)
-    if group is None:
-        raise PlanningError(f"Disc {disc.label}: no auto-mapping group for season {disc.season}.")
-
-    if match_by_duration:
-        durations = dest_durations or {}
-        tolerance = 21.0  # seconds; source scan vs existing Plex duration difference
-        tasks: list[EpisodeTask] = []
-        for title, dur in cands:
-            best: DestFile | None = None
-            best_diff = 1e18
-            for f in group["files"]:
-                key = str(f.path)
-                if key in group["matched"]:
-                    continue
-                dd = durations.get(f.path)
-                if dd is None:
-                    continue
-                diff = abs(dur - dd)
-                if diff < best_diff:
-                    best_diff = diff
-                    best = f
-            if best is not None and best_diff <= tolerance:
-                group["matched"].add(str(best.path))
-                tasks.append(_make_auto_task(
-                    title, dur, best.season, best.ep_start, best.ep_end,
-                    dest_index, backup_show_root, scfg, show_dir,
-                    existing_file=best))
-        return tasks
-
+def _sequential_plan(disc: DiscJob, cands: list[tuple[dict, float]],
+                     scfg: SeriesConfig, group: dict,
+                     dest_index: DestShowIndex, backup_show_root: Path,
+                     show_dir: Path) -> tuple[list[EpisodeTask], list[tuple[int, int]]]:
+    """Sequential unit mapping for one disc without mutating the group."""
     # Bonus/extras discs are skipped silently when there are no episode candidates.
     if scfg.prefer_surround_audio:
         cands = [(t, d) for t, d in cands
                  if any(int(a.get("ChannelCount") or 0) > 2
                         for a in (t.get("AudioList") or []))]
     if not cands:
-        return []
+        return [], []
     # Multi-angle DVDs can list the same title sequence twice; keep the first half.
     if len(cands) >= 4 and len(cands) % 2 == 0:
         half = len(cands) // 2
         if all(abs(cands[i][1] - cands[i + half][1]) <= 1.0 for i in range(half)):
             cands = cands[:half]
     if not cands:
-        return []
+        return [], []
     durs = [d for _, d in cands]
     if scfg.typical_episode_minutes and scfg.typical_episode_minutes > 0:
         base = scfg.typical_episode_minutes * 60.0
@@ -390,19 +362,25 @@ def plan_auto_disc_tasks(disc: DiscJob, titles: list[dict],
             cands = [x[0] for x in kept]
             units = [x[1] for x in kept]
     if not cands:
-        return []
-    pos = int(group["pos"])
+        return [], []
+    units_list = group["units"]
     total_units = sum(units)
-    remaining = len(group["units"]) - pos
+    remaining = len(units_list)
     if total_units > remaining:
         detail = ", ".join(
             f"T{t.get('Index')}={d:.0f}s(x{u})" for (t, d), u in zip(cands, units))
         raise PlanningError(
             f"Disc {disc.label}: source has {total_units} episode unit(s) but only "
             f"{remaining} destination episode(s) remain ({detail}).")
-    tasks = []
+    tasks: list[EpisodeTask] = []
+    used: list[tuple[int, int]] = []
+    cursor = 0
     for (title, dur), u in zip(cands, units):
-        eps = group["units"][pos:pos + u]
+        eps = units_list[cursor:cursor + u]
+        if len(eps) != u:
+            raise PlanningError(
+                f"Disc {disc.label}: not enough destination episodes for "
+                f"T{title.get('Index')}.")
         seasons = {s for s, _ in eps}
         if len(seasons) != 1:
             raise PlanningError(
@@ -411,9 +389,163 @@ def plan_auto_disc_tasks(disc: DiscJob, titles: list[dict],
         ep_start, ep_end = eps[0][1], eps[-1][1]
         tasks.append(_make_auto_task(title, dur, season, ep_start, ep_end,
                                      dest_index, backup_show_root, scfg, show_dir))
-        pos += u
-    group["pos"] = pos
-    return tasks
+        used.extend(eps)
+        cursor += u
+    return tasks, used
+
+
+def _duration_fallback_plan(disc: DiscJob, cands: list[tuple[dict, float]],
+                            group: dict, dest_index: DestShowIndex,
+                            backup_show_root: Path, scfg: SeriesConfig,
+                            show_dir: Path,
+                            dest_durations: dict[Path, float]) -> tuple[list[EpisodeTask], set[tuple[int, int]]]:
+    """Fallback: match source titles to remaining Plex files by duration."""
+    if not dest_durations:
+        return [], set()
+    remaining_units = set(group["units"])
+    available: list[tuple[DestFile, float, set[tuple[int, int]]]] = []
+    for f in group.get("files") or []:
+        dd = dest_durations.get(f.path)
+        if dd is None:
+            continue
+        file_eps = {(f.season, ep) for ep in range(f.ep_start, f.ep_end + 1)}
+        if not (file_eps & remaining_units):
+            continue
+        available.append((f, dd, file_eps))
+    if not available:
+        return [], set()
+    used_paths: set[str] = set()
+    used_eps: set[tuple[int, int]] = set()
+    tasks: list[EpisodeTask] = []
+    for title, dur in cands:
+        best: tuple[DestFile, set[tuple[int, int]]] | None = None
+        best_diff = 1e18
+        for f, dd, file_eps in available:
+            key = str(f.path)
+            if key in used_paths:
+                continue
+            diff = abs(dur - dd)
+            if diff < best_diff:
+                best_diff = diff
+                best = (f, file_eps)
+        if best is not None and best_diff <= DURATION_TOLERANCE:
+            f, file_eps = best
+            used_paths.add(str(f.path))
+            used_eps.update(file_eps & remaining_units)
+            tasks.append(_make_auto_task(
+                title, dur, f.season, f.ep_start, f.ep_end,
+                dest_index, backup_show_root, scfg, show_dir,
+                existing_file=f))
+    return tasks, used_eps
+
+
+def _dest_file_for_task(task: EpisodeTask,
+                        group: dict) -> DestFile | None:
+    for f in group.get("files") or []:
+        if (f.season == task.season and f.ep_start <= task.ep_start
+                and f.ep_end >= task.ep_end):
+            return f
+    return None
+
+
+def _fit_score(tasks: list[EpisodeTask], group: dict,
+               dest_durations: dict[Path, float]) -> tuple[list[float], int]:
+    """Return known duration differences and count of tasks without known duration."""
+    diffs: list[float] = []
+    unknown = 0
+    for task in tasks:
+        f = _dest_file_for_task(task, group)
+        if f is None or f.path not in dest_durations:
+            unknown += 1
+            continue
+        diffs.append(abs(task.duration - dest_durations[f.path]))
+    return diffs, unknown
+
+
+def plan_auto_disc_tasks(disc: DiscJob, titles: list[dict],
+                         dest_index: DestShowIndex, auto_state: dict,
+                         backup_show_root: Path, scfg: SeriesConfig,
+                         show_dir: Path,
+                         dest_durations: dict[Path, float] | None = None,
+                         match_by_duration: bool = False) -> list[EpisodeTask]:
+    """Map a disc's episode titles to destination episodes.
+
+    Default: sequential mapping using duration-based episode units, with an
+    automatic duration-matching fallback when sequential mapping fails (e.g.
+    because a disc contains episode-length extras) or clearly mismatches the
+    existing Plex durations. With match_by_duration=True: titles are always
+    matched to existing Plex files by duration.
+    """
+    cands = select_candidates(titles, scfg)
+    group = auto_state.get(disc.season)
+    if group is None:
+        raise PlanningError(f"Disc {disc.label}: no auto-mapping group for season {disc.season}.")
+
+    if match_by_duration:
+        durations = dest_durations or {}
+        tasks: list[EpisodeTask] = []
+        for title, dur in cands:
+            best: DestFile | None = None
+            best_diff = 1e18
+            for f in group["files"]:
+                key = str(f.path)
+                if key in group["matched"]:
+                    continue
+                dd = durations.get(f.path)
+                if dd is None:
+                    continue
+                diff = abs(dur - dd)
+                if diff < best_diff:
+                    best_diff = diff
+                    best = f
+            if best is not None and best_diff <= DURATION_TOLERANCE:
+                group["matched"].add(str(best.path))
+                tasks.append(_make_auto_task(
+                    title, dur, best.season, best.ep_start, best.ep_end,
+                    dest_index, backup_show_root, scfg, show_dir,
+                    existing_file=best))
+        return tasks
+
+    seq_error: PlanningError | None = None
+    seq_tasks: list[EpisodeTask] = []
+    seq_used: list[tuple[int, int]] = []
+    try:
+        seq_tasks, seq_used = _sequential_plan(
+            disc, cands, scfg, group, dest_index, backup_show_root, show_dir)
+    except PlanningError as exc:
+        seq_error = exc
+
+    durations = dest_durations or {}
+    use_fallback = seq_error is not None
+    if seq_error is None and seq_tasks and durations:
+        seq_diffs, unknown = _fit_score(seq_tasks, group, durations)
+        if not unknown and seq_diffs and any(d > DURATION_TOLERANCE for d in seq_diffs):
+            # Sequential mapping disagrees with the existing Plex durations;
+            # try duration matching and keep it if it fits better.
+            fb_tasks, _fb_used = _duration_fallback_plan(
+                disc, cands, group, dest_index, backup_show_root, scfg,
+                show_dir, durations)
+            if fb_tasks:
+                fb_diffs, _fb_unknown = _fit_score(fb_tasks, group, durations)
+                if fb_diffs:
+                    seq_avg = sum(seq_diffs) / len(seq_diffs)
+                    fb_avg = sum(fb_diffs) / len(fb_diffs)
+                    if fb_avg < seq_avg:
+                        use_fallback = True
+
+    if use_fallback:
+        fb_tasks, fb_used = _duration_fallback_plan(
+            disc, cands, group, dest_index, backup_show_root, scfg,
+            show_dir, durations)
+        if fb_tasks:
+            group["units"] = [u for u in group["units"] if u not in fb_used]
+            return fb_tasks
+        if seq_error is not None:
+            raise seq_error
+
+    used = set(seq_used)
+    group["units"] = [u for u in group["units"] if u not in used]
+    return seq_tasks
 
 
 def select_candidates(titles: list[dict], scfg: SeriesConfig) -> list[tuple[dict, float]]:
