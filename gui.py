@@ -35,6 +35,7 @@ from bitvault.overrides import (
     discard_override, load_overrides, parse_assignment, save_overrides,
 )
 from bitvault.pipeline import run_job
+from bitvault.preflight import run_preflight
 from bitvault.preview import build_series_preview
 from bitvault.power import AwakeGuard, perform_after_action
 from bitvault.state import StateStore
@@ -140,6 +141,8 @@ class BitVaultGUI:
             self._append_log(f"{APP_NAME} ready. Config: {CONFIG_PATH}")
             self._start_index_scan()
             if "--self-test" not in sys.argv:
+                threading.Thread(target=self._startup_validation_worker,
+                                 daemon=True).start()
                 self.root.after(700, self._maybe_prompt_metadata_setup)
 
     # ---------------------------------------------------------------- styling
@@ -239,6 +242,8 @@ class BitVaultGUI:
         meta_frame.pack(side="right")
         ttk.Button(meta_frame, text="API keys & help", style="Accent.TButton",
                    command=lambda: self._open_api_dialog(first_run=False)).pack(side="right")
+        ttk.Button(meta_frame, text="Preflight check",
+                   command=self._open_preflight_dialog).pack(side="right", padx=(0, 8))
         self.metadata_status = tk.StringVar(value="")
         ttk.Label(meta_frame, textvariable=self.metadata_status,
                   style="SubHeader.TLabel").pack(side="right", padx=(0, 10))
@@ -801,6 +806,122 @@ class BitVaultGUI:
             self._start_queue()
         else:
             messagebox.showinfo("Start all shows", "All configured shows are already queued or done.")
+
+    # ------------------------------------------------------- preflight
+    def _startup_validation_worker(self) -> None:
+        if self.cfg is None:
+            return
+        try:
+            checks = run_preflight(
+                self.cfg, self.hb, self.ffprobe, test_writes=False,
+                lock_held=bool(self.instance_lock and self.instance_lock.acquired))
+            self.ui_queue.put(("startup_preflight", checks))
+        except Exception as exc:  # noqa: BLE001
+            self.ui_queue.put(("startup_preflight", [
+                type("C", (), {"name": "Startup validation", "status": "error",
+                               "detail": str(exc)})()]))
+
+    def _open_preflight_dialog(self) -> None:
+        if self.cfg is None:
+            messagebox.showerror("Configuration", self.cfg_error or "No configuration")
+            return
+        existing = getattr(self, "_preflight_dlg", None)
+        try:
+            if existing is not None and existing.winfo_exists():
+                existing.lift()
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        dlg = tk.Toplevel(self.root)
+        self._preflight_dlg = dlg
+        dlg.title("Preflight check")
+        dlg.geometry("980x560")
+        dlg.configure(bg=BG)
+        outer = ttk.Frame(dlg, style="TFrame", padding=12)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="Preflight check", style="Header.TLabel").pack(anchor="w")
+        ttk.Label(outer,
+                  text="Checks paths, write permissions (temporary test file), free space, "
+                       "tools, encoders and the single-instance lock.",
+                  style="SubHeader.TLabel").pack(anchor="w", pady=(2, 8))
+        status_var = tk.StringVar(value="Running checks...")
+        ttk.Label(outer, textvariable=status_var,
+                  style="SubHeader.TLabel").pack(anchor="w", pady=(0, 6))
+        table = ttk.Frame(outer, style="TFrame")
+        table.pack(fill="both", expand=True)
+        cols = ("check", "status", "detail")
+        tree = ttk.Treeview(table, columns=cols, show="headings", selectmode="browse")
+        heads = {"check": "Check", "status": "Status", "detail": "Details"}
+        widths = {"check": 210, "status": 80, "detail": 650}
+        for c in cols:
+            tree.heading(c, text=heads[c])
+            tree.column(c, width=widths[c], anchor="w", stretch=(c == "detail"))
+        tree.pack(side="left", fill="both", expand=True)
+        sb = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
+        sb.pack(side="right", fill="y")
+        tree.configure(yscrollcommand=sb.set)
+        tree.tag_configure("error", foreground=RED)
+        tree.tag_configure("warn", foreground=GOLD)
+        tree.tag_configure("ok", foreground=GREEN)
+        dlg._bv_tree = tree
+        dlg._bv_status_var = status_var
+        btns = ttk.Frame(outer, style="TFrame")
+        btns.pack(fill="x", pady=(10, 0))
+        ttk.Button(btns, text="Run again", style="Accent.TButton",
+                   command=lambda: self._preflight_run_async(dlg)).pack(side="left")
+        ttk.Button(btns, text="Close", command=dlg.destroy).pack(side="right")
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        self._preflight_run_async(dlg)
+
+    def _preflight_run_async(self, dlg) -> None:
+        if self.cfg is None:
+            return
+        try:
+            if not dlg.winfo_exists():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        tree = dlg._bv_tree
+        for iid in tree.get_children():
+            tree.delete(iid)
+        dlg._bv_status_var.set("Running checks (including temporary write tests)...")
+
+        def worker():
+            try:
+                checks = run_preflight(
+                    self.cfg, self.hb, self.ffprobe, test_writes=True,
+                    lock_held=bool(self.instance_lock and self.instance_lock.acquired))
+                self.ui_queue.put(("preflight_ready", dlg, checks, None))
+            except Exception as exc:  # noqa: BLE001
+                self.ui_queue.put(("preflight_ready", dlg, [], str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_preflight_ready(self, dlg, checks, error: str | None) -> None:
+        try:
+            if not dlg.winfo_exists():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        tree = dlg._bv_tree
+        for iid in tree.get_children():
+            tree.delete(iid)
+        if error:
+            dlg._bv_status_var.set(f"Error: {error}")
+            return
+        ok = warn = err = 0
+        for idx, chk in enumerate(checks):
+            status = getattr(chk, "status", "error")
+            if status == "ok":
+                ok += 1
+            elif status == "warn":
+                warn += 1
+            else:
+                err += 1
+            tree.insert("", "end", iid=str(idx), tags=(status,), values=(
+                getattr(chk, "name", ""), status.upper(),
+                getattr(chk, "detail", "")))
+        dlg._bv_status_var.set(f"{ok} OK, {warn} warning(s), {err} error(s)")
 
     # ------------------------------------------------------- mapping preview
     def _open_mapping_preview(self) -> None:
@@ -1705,6 +1826,21 @@ class BitVaultGUI:
                 elif kind == "preview_ready":
                     _, dlg, key, result, error = msg
                     self._handle_preview_ready(dlg, key, result, error)
+                elif kind == "startup_preflight":
+                    checks = msg[1]
+                    ok = sum(1 for c in checks if getattr(c, "status", "") == "ok")
+                    warn = sum(1 for c in checks if getattr(c, "status", "") == "warn")
+                    err = sum(1 for c in checks if getattr(c, "status", "") == "error")
+                    self._append_log(f"Startup config check: {ok} OK, "
+                                     f"{warn} warning(s), {err} error(s).")
+                    for chk in checks:
+                        if getattr(chk, "status", "ok") != "ok":
+                            self._append_log(
+                                f"  [{getattr(chk, 'status', 'error').upper()}] "
+                                f"{getattr(chk, 'name', '')}: {getattr(chk, 'detail', '')}")
+                elif kind == "preflight_ready":
+                    _, dlg, checks, error = msg
+                    self._handle_preflight_ready(dlg, checks, error)
                 elif kind == "api_test_ready":
                     _, dlg, key, ok, msg_text = msg
                     try:

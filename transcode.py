@@ -16,6 +16,7 @@ from pathlib import Path
 from bitvault.config import load_config
 from bitvault.lock import LockError, SingleInstanceLock
 from bitvault.pipeline import run_job
+from bitvault.preflight import run_preflight
 from bitvault.state import StateStore
 from bitvault.tools import check_tools, resolve_tool
 
@@ -34,6 +35,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="Analyse and show a report only; change nothing.")
     mode.add_argument("--run", action="store_true",
                       help="Actually run (encode, upload, replace old Plex files).")
+    mode.add_argument("--preflight", action="store_true",
+                      help="Check paths, permissions, tools, encoders and lock.")
     parser.add_argument("--only", action="append", default=None,
                         help="Limit to one or more shows from [series] in config.toml "
                              "(use the source folder name, e.g. 'FRIENDS (series)').")
@@ -68,6 +71,14 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(args, cfg, only_discs: set[int] | None) -> int:
+    if args.preflight:
+        checks = run_preflight(cfg, test_writes=True, lock_held=True)
+        errors = 0
+        for chk in checks:
+            print(f"[{chk.status.upper():5}] {chk.name}: {chk.detail}")
+            if chk.status == "error":
+                errors += 1
+        return 0 if errors == 0 else 1
     try:
         hb = resolve_tool(cfg.tools.handbrakecli, "HandBrakeCLI.exe")
         ffprobe = resolve_tool(cfg.tools.ffprobe, "ffprobe.exe")
