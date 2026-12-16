@@ -280,23 +280,36 @@ class MetadataClient:
         if headers:
             hdrs.update(headers)
         req = urllib.request.Request(url, headers=hdrs)
-        try:
-            with urllib.request.urlopen(req, timeout=self.mcfg.timeout_seconds) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                data = json.loads(raw)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                raise MetadataError(
-                    "TMDB rejected the API key (HTTP 401). Check the key under 'API keys & help'.") from exc
-            if exc.code == 404:
-                raise MetadataError("Metadata not found (HTTP 404).") from exc
-            if exc.code == 429:
-                raise MetadataError("Metadata API rate limit reached (HTTP 429). Try again later.") from exc
-            raise MetadataError(f"Metadata API error: HTTP {exc.code} {exc.reason}") from exc
-        except urllib.error.URLError as exc:
-            raise MetadataError(f"Could not reach metadata API: {exc.reason}") from exc
-        except Exception as exc:  # noqa: BLE001
-            raise MetadataError(f"Metadata request failed: {exc}") from exc
+        data = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=self.mcfg.timeout_seconds) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    data = json.loads(raw)
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401:
+                    raise MetadataError(
+                        "TMDB rejected the API key (HTTP 401). Check the key under 'API keys & help'.") from exc
+                if exc.code == 404:
+                    raise MetadataError("Metadata not found (HTTP 404).") from exc
+                if exc.code == 429:
+                    if attempt < 2:
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+                    raise MetadataError(
+                        "Metadata API rate limit reached (HTTP 429). Try again later.") from exc
+                if exc.code >= 500 and attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise MetadataError(f"Metadata API error: HTTP {exc.code} {exc.reason}") from exc
+            except urllib.error.URLError as exc:
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise MetadataError(f"Could not reach metadata API: {exc.reason}") from exc
+            except Exception as exc:  # noqa: BLE001
+                raise MetadataError(f"Metadata request failed: {exc}") from exc
         self._cache_set(cache_key, data)
         return data
 
