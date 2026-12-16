@@ -120,6 +120,8 @@ class BitVaultGUI:
         self._setup_style()
         self._build_ui()
         self._load_settings()
+        if self.cfg is not None and not self.cfg_error and not self.lock_error:
+            self._autofill_queue()
         self._refresh_tree()
         self.root.after(100, self._poll_ui)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -306,13 +308,14 @@ class BitVaultGUI:
         # --- Queue ---
         q_frame = ttk.LabelFrame(left, text="2 · Queue", padding=10)
         q_frame.pack(fill="both", expand=True, pady=(10, 0))
-        qcols = ("source", "show", "mode", "status", "progress", "action")
+        qcols = ("source", "show", "mode", "status", "progress", "eta", "speed", "action")
         self.tree = ttk.Treeview(q_frame, columns=qcols, show="headings", height=8,
                                  selectmode="browse")
         qheads = {"source": "Source", "show": "Title", "mode": "Mode", "status": "Status",
-                  "progress": "Progress", "action": "Current action"}
-        qwidths = {"source": 165, "show": 155, "mode": 65, "status": 78,
-                   "progress": 68, "action": 230}
+                  "progress": "Progress", "eta": "ETA", "speed": "Speed",
+                  "action": "Current action"}
+        qwidths = {"source": 135, "show": 130, "mode": 55, "status": 68,
+                   "progress": 100, "eta": 58, "speed": 70, "action": 185}
         for c in qcols:
             self.tree.heading(c, text=qheads[c])
             self.tree.column(c, width=qwidths[c], anchor="w", stretch=(c == "action"))
@@ -354,6 +357,11 @@ class BitVaultGUI:
         ttk.Checkbutton(opt_frame, text="Only perform the after-action if all tasks succeeded",
                         variable=self.only_success_var,
                         command=self._save_settings).pack(anchor="w", pady=(8, 0))
+        self.auto_fill_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt_frame,
+                        text="Auto-fill queue with configured shows on startup",
+                        variable=self.auto_fill_var,
+                        command=self._save_settings).pack(anchor="w", pady=(8, 0))
         ttk.Label(opt_frame, foreground=MUTED,
                   text="Tip for long/overnight runs. Shutdown has a 60-second delay "
                        "(cancel with: shutdown /a).",
@@ -386,6 +394,15 @@ class BitVaultGUI:
         self.progress_var = tk.StringVar(value="0 / 0")
         ttk.Label(ctrl, textvariable=self.progress_var, style="TLabel", width=18).pack(side="left")
 
+        qprog = ttk.Frame(outer, style="TFrame")
+        qprog.pack(fill="x", pady=(6, 0))
+        ttk.Label(qprog, text="Queue progress:", style="TLabel").pack(side="left")
+        self.total_progress = ttk.Progressbar(qprog, mode="determinate", maximum=100)
+        self.total_progress.pack(side="left", fill="x", expand=True, padx=(8, 8))
+        self.total_progress_var = tk.StringVar(value="0 / 0")
+        ttk.Label(qprog, textvariable=self.total_progress_var, style="TLabel",
+                  width=60).pack(side="left")
+
         self.current_var = tk.StringVar(value="No task running")
         ttk.Label(outer, textvariable=self.current_var, style="SubHeader.TLabel",
                   anchor="w").pack(fill="x")
@@ -402,6 +419,7 @@ class BitVaultGUI:
         action = data.get("after_action", "Do nothing")
         self.after_action_var.set(action if action in AFTER_ACTIONS else "Do nothing")
         self.only_success_var.set(bool(data.get("only_if_success", True)))
+        self.auto_fill_var.set(bool(data.get("auto_fill_queue", True)))
         self._metadata_prompt_dismissed = bool(data.get("metadata_prompt_dismissed", False))
         self._update_metadata_status()
 
@@ -410,6 +428,7 @@ class BitVaultGUI:
             "keep_awake": bool(self.keep_awake_var.get()),
             "after_action": self.after_action_var.get(),
             "only_if_success": bool(self.only_success_var.get()),
+            "auto_fill_queue": bool(self.auto_fill_var.get()),
             "metadata_prompt_dismissed": bool(self._metadata_prompt_dismissed),
         }
         try:
@@ -1190,6 +1209,75 @@ class BitVaultGUI:
         return result["candidate"]
 
     # ---------------------------------------------------------------- queue
+    def _autofill_queue(self) -> None:
+        if self.cfg is None or not self.auto_fill_var.get():
+            return
+        existing = {it.get("key") for it in self.items if it.get("kind") == "series"}
+        added = 0
+        for key, scfg in self.cfg.series.items():
+            if key in existing:
+                continue
+            self.items.append({
+                "id": uuid.uuid4().hex, "kind": "series", "key": key,
+                "mode": "run", "status": "waiting", "processed": 0, "total": None,
+                "action": "", "source": key, "show": scfg.show,
+            })
+            added += 1
+        if added:
+            self._save_queue()
+            self._append_log(f"Auto-filled queue with {added} configured show(s).")
+
+    @staticmethod
+    def _format_eta(seconds) -> str:
+        if seconds is None:
+            return ""
+        try:
+            sec = max(0, int(round(float(seconds))))
+        except (TypeError, ValueError):
+            return ""
+        if sec >= 3600:
+            return f"{sec // 3600}:{(sec % 3600) // 60:02d}:{sec % 60:02d}"
+        return f"{sec // 60:02d}:{sec % 60:02d}"
+
+    @staticmethod
+    def _progress_bar_text(done: int, total: int | None) -> str:
+        if not total:
+            return ""
+        frac = max(0.0, min(1.0, done / float(total)))
+        filled = int(round(frac * 8))
+        return "█" * filled + "░" * (8 - filled) + f" {int(round(frac * 100))}%"
+
+    def _update_queue_totals(self) -> None:
+        if not hasattr(self, "total_progress"):
+            return
+        items = list(self.items)
+        if not items:
+            self.total_progress["value"] = 0
+            self.total_progress_var.set("0 / 0 tasks")
+            return
+        fractions: list[float] = []
+        done_count = 0
+        for it in items:
+            total = it.get("total") or 0
+            processed = int(it.get("processed") or 0)
+            status = it.get("status")
+            if total:
+                fractions.append(max(0.0, min(1.0, processed / float(total))))
+            elif status == "done":
+                fractions.append(1.0)
+            else:
+                fractions.append(0.0)
+            if status in ("done", "error", "stopped"):
+                done_count += 1
+        avg = sum(fractions) / len(fractions)
+        self.total_progress["value"] = avg * 100.0
+        current = next((it for it in items if it.get("id") == self.current_id), None)
+        eta_part = ""
+        if current is not None and current.get("eta_seconds") is not None:
+            eta_part = f" · current ETA {self._format_eta(current.get('eta_seconds'))}"
+        self.total_progress_var.set(
+            f"{done_count}/{len(items)} tasks · {avg * 100:.0f}%{eta_part}")
+
     def _load_queue(self) -> list[dict]:
         if not QUEUE_FILE.exists():
             return []
@@ -1217,6 +1305,8 @@ class BitVaultGUI:
                 it.setdefault("mode", "run")
                 it.setdefault("processed", 0)
                 it.setdefault("total", None)
+                it.setdefault("eta_seconds", None)
+                it.setdefault("speed", None)
                 it.setdefault("action", "")
                 it.setdefault("source", it.get("key", ""))
                 it.setdefault("show", "")
@@ -1279,20 +1369,28 @@ class BitVaultGUI:
             self.tree.delete(iid)
         for it in self.items:
             total = it.get("total")
-            done = it.get("processed", 0)
-            prog = f"{done}/{total}" if total else (str(done) if done else "")
+            done = int(it.get("processed") or 0)
+            prog = self._progress_bar_text(done, total)
+            if not prog and done:
+                prog = str(done)
+            eta = self._format_eta(it.get("eta_seconds"))
+            speed = it.get("speed")
+            speed_text = f"{float(speed) * 60:.1f} ep/min" if speed else ""
             mode = "dry-run" if it.get("mode") == "dry-run" else "run"
             status = it.get("status", "waiting")
             tags = (status,) if status in ("done", "error", "running", "stopped") else ()
             self.tree.insert("", "end", iid=it["id"], tags=tags,
                              values=(it.get("source", ""), it.get("show", ""), mode,
-                                     status, prog, it.get("action", "")))
+                                     status, prog, eta, speed_text,
+                                     it.get("action", "")))
         if selected and self.tree.exists(selected):
             self.tree.selection_set(selected)
         self._update_buttons()
+        self._update_queue_totals()
 
     def _update_buttons(self) -> None:
-        self.start_btn.configure(state="disabled" if self.running else "normal")
+        self.start_btn.configure(
+            state="disabled" if (self.running or self.lock_error) else "normal")
         self.stop_btn.configure(state="normal" if self.running else "disabled")
         state = "disabled" if self.running else "normal"
         for b in (self.remove_btn, self.up_btn, self.down_btn, self.clear_btn):
@@ -1520,6 +1618,9 @@ class BitVaultGUI:
                     if etype == "job_start":
                         it["total"] = ev.get("total_episodes")
                         it["processed"] = 0
+                        it["started_at"] = datetime.now().timestamp()
+                        it["eta_seconds"] = None
+                        it["speed"] = None
                         self.progress["value"] = 0
                         self.progress_var.set(f"0 / {it['total']}")
                     elif etype == "disc_start":
@@ -1529,15 +1630,23 @@ class BitVaultGUI:
                                            + int(ev.get("units", 1)))
                         it["action"] = f"{str(ev.get('status', '')).upper()}: {ev.get('target', '')}"
                         total = it.get("total") or 0
+                        processed = int(it.get("processed") or 0)
+                        started = it.get("started_at")
+                        if total and processed > 0 and started:
+                            elapsed = max(1.0, datetime.now().timestamp() - float(started))
+                            it["speed"] = processed / elapsed
+                            remaining = max(0, total - processed)
+                            it["eta_seconds"] = elapsed * remaining / processed
                         if total:
-                            self.progress["value"] = min(100.0, 100.0 * it["processed"] / total)
-                            self.progress_var.set(f"{it['processed']} / {total}")
+                            self.progress["value"] = min(100.0, 100.0 * processed / total)
+                            self.progress_var.set(f"{processed} / {total}")
                     elif etype == "disc_done":
                         it["action"] = f"Disc {ev.get('label')} done"
                     elif etype == "job_end":
                         it["action"] = (f"Done: {ev.get('success', 0)} ok, "
                                         f"{ev.get('skipped', 0)} skipped, "
                                         f"{ev.get('failures', 0)} error(s)")
+                        it["eta_seconds"] = None
                         if it.get("mode") != "dry-run":
                             self.progress["value"] = 100.0
                             total = it.get("total") or 0
