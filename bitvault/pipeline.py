@@ -10,11 +10,11 @@ from pathlib import Path
 from typing import Callable
 
 from .analyzer import EncodeSettings, build_encode_args, duration_seconds, make_settings
+from .cache import MediaCache, ffprobe_duration_cached, scan_titles_cached
 from .config import Config, SeriesConfig
 from .handbrake import run_encode
-from .hbscan import scan_titles
 from .power import AwakeGuard
-from .probe import ffprobe_json, verify_output
+from .probe import verify_output
 from .series import (
     DISC_RE, DestShowIndex, DiscJob, EpisodeTask, PlanningError,
     all_episodes_complete, auto_remaining, auto_show_complete, build_cumulative,
@@ -157,7 +157,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                log=print, max_discs: int | None = None,
                progress: ProgressCB = None,
                should_stop: StopCB = None,
-               only_discs: set[int] | None = None) -> bool:
+               only_discs: set[int] | None = None,
+               cache: MediaCache | None = None) -> bool:
     def emit(**kw) -> None:
         if progress is not None:
             try:
@@ -228,8 +229,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
             log("Reading existing Plex durations for duration matching...")
             for f in dest_index.files:
                 try:
-                    info = ffprobe_json(ffprobe, f.path)
-                    dur_s = float((info.get("format") or {}).get("duration") or 0.0)
+                    dur_s = ffprobe_duration_cached(cache, ffprobe, f.path)
                     if dur_s > 0:
                         dest_durations[f.path] = dur_s
                 except Exception:  # noqa: BLE001
@@ -261,7 +261,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
             try:
                 scan_log = (cfg.paths.log_dir / _safe(scfg.show) / "_dryrun"
                             / f"{_safe(disc.label)}.scan.log")
-                titles, _ = scan_titles(hb, disc.source, log_path=scan_log)
+                titles, _ = scan_titles_cached(cache, hb, disc.source,
+                                               log_path=scan_log)
                 if is_auto:
                     tasks = plan_auto_disc_tasks(
                         disc, titles, dest_index, auto_state, backup_show_root,
@@ -362,7 +363,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
             scan_log = (cfg.paths.log_dir / _safe(scfg.show) / _safe(disc.label)
                         / "scan.log")
             try:
-                titles, _ = scan_titles(hb, disc.local_copy, log_path=scan_log)
+                titles, _ = scan_titles_cached(cache, hb, disc.local_copy,
+                                               log_path=scan_log)
                 if is_auto:
                     tasks = plan_auto_disc_tasks(
                         disc, titles, dest_index, auto_state, backup_show_root,
@@ -581,21 +583,21 @@ def _cumulative_for_series(scfg: SeriesConfig,
 
 def _plan_files_disc(disc: dict, hb: str, ffprobe: str,
                      cumulative: list[tuple[int, int]], scfg: SeriesConfig,
-                     show_dir: Path, log_dir: Path) -> list[EpisodeTask]:
+                     show_dir: Path, log_dir: Path,
+                     cache: MediaCache | None = None) -> list[EpisodeTask]:
     """Scan separate files, filter out play-all/extras and map them to episodes."""
     min_s = scfg.min_episode_minutes * 60.0
     max_s = scfg.max_episode_minutes * 60.0
     candidates: list[tuple[Path, dict, float]] = []
     for p in disc["files"]:
         try:
-            info = ffprobe_json(ffprobe, p)
-            dur = float((info.get("format") or {}).get("duration") or 0)
+            dur = ffprobe_duration_cached(cache, ffprobe, p)
         except Exception:  # noqa: BLE001
             dur = 0.0
         if dur < min_s or dur > max_s:
             continue
         scan_log = log_dir / f"{_safe(p.stem)}.scan.log"
-        titles, _ = scan_titles(hb, p, log_path=scan_log)
+        titles, _ = scan_titles_cached(cache, hb, p, log_path=scan_log)
         if not titles:
             continue
         title = titles[0]
@@ -629,7 +631,8 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                      log=print, max_discs: int | None = None,
                      progress: ProgressCB = None,
                      should_stop: StopCB = None,
-                     only_discs: set[int] | None = None) -> bool:
+                     only_discs: set[int] | None = None,
+                     cache: MediaCache | None = None) -> bool:
     def emit(**kw) -> None:
         if progress is not None:
             try:
@@ -696,7 +699,7 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                 log_dir = (cfg.paths.log_dir / _safe(scfg.show) / "_dryrun"
                            / _safe(disc["label"]))
                 tasks = _plan_files_disc(disc, hb, ffprobe, cumulative, scfg,
-                                         show_dir, log_dir)
+                                         show_dir, log_dir, cache=cache)
             except Exception as exc:  # noqa: BLE001
                 log(f"  ERROR: {exc}")
                 failures += 1
@@ -732,7 +735,7 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
         log_dir = cfg.paths.log_dir / _safe(scfg.show) / _safe(disc["label"])
         try:
             tasks = _plan_files_disc(disc, hb, ffprobe, cumulative, scfg,
-                                     show_dir, log_dir)
+                                     show_dir, log_dir, cache=cache)
         except Exception as exc:  # noqa: BLE001
             log(f"[ERROR] planning {disc['label']}: {exc}")
             state.record_failure(disc["folder"], 0, disc["label"], str(exc))
@@ -869,6 +872,11 @@ def run_job(cfg: Config, scfg: SeriesConfig, *, keep_awake: bool = True,
     log = kwargs.get("log", print)
     dry_run = bool(kwargs.get("dry_run", False))
     guard = AwakeGuard(keep_awake and not dry_run)
+    cache = kwargs.pop("cache", None)
+    own_cache = cache is None
+    if own_cache:
+        cache = MediaCache(cfg.paths.cache_db)
+    kwargs["cache"] = cache
     if guard.start():
         log("Sleep prevention enabled: the computer will stay awake while this job runs.")
     try:
@@ -876,6 +884,8 @@ def run_job(cfg: Config, scfg: SeriesConfig, *, keep_awake: bool = True,
             return run_files_series(cfg, scfg, **kwargs)
         return run_series(cfg, scfg, **kwargs)
     finally:
+        if own_cache and cache is not None:
+            cache.close()
         if guard.active:
             guard.stop()
             log("Sleep prevention released.")

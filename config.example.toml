@@ -15,6 +15,8 @@ work_dir = 'D:\MediaWork'
 backup_dir = 'D:\MediaWork\backup'
 state_db = 'state.db'
 log_dir = 'logs'
+# Local cache for HandBrake scan results and media durations (ignored by Git).
+cache_db = 'cache.db'
 
 [tools]
 # Tool names (looked up in PATH / WinGet folder) or full paths to the .exe files.

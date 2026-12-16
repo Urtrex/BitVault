@@ -19,6 +19,7 @@ class PathsConfig:
     backup_dir: Path
     state_db: Path
     log_dir: Path
+    cache_db: Path
 
 
 @dataclass
@@ -119,11 +120,14 @@ def load_config(path: str | Path) -> Config:
         backup_dir=_p(p["backup_dir"]),
         state_db=_p(p.get("state_db", "state.db")),
         log_dir=_p(p.get("log_dir", "logs")),
+        cache_db=_p(p.get("cache_db", "cache.db")),
     )
     if not paths.state_db.is_absolute():
         paths.state_db = base / paths.state_db
     if not paths.log_dir.is_absolute():
         paths.log_dir = base / paths.log_dir
+    if not paths.cache_db.is_absolute():
+        paths.cache_db = base / paths.cache_db
 
     t = raw["tools"]
     tools = ToolsConfig(handbrakecli=str(t["handbrakecli"]),
