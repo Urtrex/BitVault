@@ -10,8 +10,9 @@ from .metadata import fetch_episode_runtimes
 from .overrides import apply_overrides, load_overrides, task_override_key
 from .series import (
     DestShowIndex, EpisodeTask, PlanningError, all_episodes_complete,
-    auto_remaining, auto_show_complete, build_cumulative, discover_discs,
-    plan_auto_disc_tasks, plan_disc_tasks, prepare_auto_state, scan_dest_show,
+    auto_remaining, auto_show_complete, build_cumulative, destination_label,
+    destination_root, discover_discs, plan_auto_disc_tasks, plan_disc_tasks,
+    prepare_auto_state, scan_dest_show,
 )
 
 
@@ -74,22 +75,32 @@ def _build(cfg: Config, scfg: SeriesConfig, hb: str, ffprobe: str,
         _cumulative_for_series, _discover_file_discs, _plan_files_disc,
     )
 
-    show_dir = cfg.paths.series_dest / scfg.show
-    backup_show_root = cfg.paths.backup_dir / "Series" / scfg.show
+    show_dir = destination_root(cfg, scfg) / scfg.show
+    backup_show_root = cfg.paths.backup_dir / destination_label(scfg) / scfg.show
     dest_index = scan_dest_show(show_dir)
     overrides = load_overrides(cfg)
     show_key = scfg.source_folder
     rows: list[dict] = []
     is_auto = scfg.strategy == "disc_auto"
 
-    if scfg.strategy == "files_cumulative":
+    if scfg.strategy in ("files_cumulative", "files_boxset"):
         cumulative = _cumulative_for_series(scfg, dest_index)
         if not cumulative:
             return {"message": f"No episode layout known for {scfg.show}.", "rows": []}
         if all_episodes_complete(dest_index, cumulative):
             return {"message": f"All {len(cumulative)} episode(s) already present "
                                f"as MKV; nothing to map.", "rows": []}
-        discs = _discover_file_discs(cfg, scfg)
+        if scfg.strategy == "files_boxset":
+            src_dir = cfg.paths.source_root / scfg.source_folder
+            from .pipeline import FILE_EXTS, _natkey, _safe
+            files = sorted(
+                [p for p in src_dir.rglob("*") if p.is_file()
+                 and p.suffix.lower() in FILE_EXTS],
+                key=lambda p: _natkey(str(p.relative_to(src_dir))))
+            discs = [{"number": 1, "folder": src_dir, "label": scfg.source_folder,
+                      "start": 1, "end": len(cumulative), "files": files}]
+        else:
+            discs = _discover_file_discs(cfg, scfg)
         for disc in discs:
             label = disc["label"]
             log_dir = cfg.paths.log_dir / _safe(scfg.show) / "_preview" / _safe(label)

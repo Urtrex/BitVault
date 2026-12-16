@@ -657,7 +657,8 @@ class BitVaultGUI:
         try:
             results: list[dict] = []
             for key, scfg in self.cfg.series.items():
-                label = f"Series\\{scfg.show}"
+                label = (f"Documentaries\\{scfg.show}" if scfg.destination == "docs"
+                         else f"Series\\{scfg.show}")
                 results.append({
                     "iid": f"series:{key}", "kind": "series", "key": key,
                     "type": "TV show", "source": key, "show": scfg.show,

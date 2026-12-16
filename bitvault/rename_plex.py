@@ -11,13 +11,13 @@ from .config import Config
 from .metadata import (
     MetadataClient, MetadataError, fetch_episode_info, sanitize_title_for_path,
 )
-from .series import scan_dest_show
+from .series import destination_root, scan_dest_show
 
 
 def _series_entries(cfg: Config) -> list[dict]:
     rows: list[dict] = []
     for key, scfg in cfg.series.items():
-        show_dir = cfg.paths.series_dest / scfg.show
+        show_dir = destination_root(cfg, scfg) / scfg.show
         if not show_dir.exists():
             continue
         info = fetch_episode_info(cfg, scfg.show)

@@ -264,6 +264,14 @@ def _expected_for_file(f: DestFile, dest_durations: dict[Path, float],
     return None
 
 
+def destination_root(cfg: Config, scfg: SeriesConfig) -> Path:
+    return cfg.paths.docs_dest if scfg.destination == "docs" else cfg.paths.series_dest
+
+
+def destination_label(scfg: SeriesConfig) -> str:
+    return "Documentaries" if scfg.destination == "docs" else "Series"
+
+
 def _files_for_season(dest_index: DestShowIndex, season: int | None) -> list[DestFile]:
     if season is None:
         return list(dest_index.files)

@@ -20,8 +20,8 @@ from .probe import verify_output
 from .series import (
     DISC_RE, DestShowIndex, DiscJob, EpisodeTask, PlanningError,
     all_episodes_complete, auto_remaining, auto_show_complete, build_cumulative,
-    discover_discs, plan_auto_disc_tasks, plan_disc_tasks, prepare_auto_state,
-    scan_dest_show,
+    destination_label, destination_root, discover_discs, plan_auto_disc_tasks,
+    plan_disc_tasks, prepare_auto_state, scan_dest_show,
 )
 from .state import StateStore
 from .transfer import atomic_copy, permanent_delete, verify_size
@@ -182,8 +182,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
             except Exception:  # noqa: BLE001
                 pass
 
-    show_dir = cfg.paths.series_dest / scfg.show
-    backup_show_root = cfg.paths.backup_dir / "Series" / scfg.show
+    show_dir = destination_root(cfg, scfg) / scfg.show
+    backup_show_root = cfg.paths.backup_dir / destination_label(scfg) / scfg.show
     dest_index = scan_dest_show(show_dir)
     overrides = load_overrides(cfg)
     if dest_index.season_max:
@@ -692,8 +692,8 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
             except Exception:  # noqa: BLE001
                 pass
 
-    show_dir = cfg.paths.series_dest / scfg.show
-    backup_show_root = cfg.paths.backup_dir / "Series" / scfg.show
+    show_dir = destination_root(cfg, scfg) / scfg.show
+    backup_show_root = cfg.paths.backup_dir / destination_label(scfg) / scfg.show
     dest_index = scan_dest_show(show_dir)
     overrides = load_overrides(cfg)
     cumulative = _cumulative_for_series(scfg, dest_index)
@@ -713,7 +713,19 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
              stopped=False)
         return True
     try:
-        discs = _discover_file_discs(cfg, scfg, max_discs=max_discs, only_discs=only_discs)
+        if scfg.strategy == "files_boxset":
+            src_dir = cfg.paths.source_root / scfg.source_folder
+            if not src_dir.exists():
+                raise PlanningError(f"Source folder does not exist: {src_dir}")
+            files = sorted(
+                [p for p in src_dir.rglob("*") if p.is_file()
+                 and p.suffix.lower() in FILE_EXTS
+                 and not (p.name.startswith(".") or p.name.startswith("#"))],
+                key=lambda p: _natkey(str(p.relative_to(src_dir))))
+            discs = [{"number": 1, "folder": src_dir, "label": scfg.source_folder,
+                      "start": 1, "end": len(cumulative), "files": files}] if files else []
+        else:
+            discs = _discover_file_discs(cfg, scfg, max_discs=max_discs, only_discs=only_discs)
     except PlanningError as exc:
         log(f"ERROR while discovering discs: {exc}")
         return False
@@ -954,7 +966,7 @@ def run_job(cfg: Config, scfg: SeriesConfig, *, keep_awake: bool = True,
     if guard.start():
         log("Sleep prevention enabled: the computer will stay awake while this job runs.")
     try:
-        if scfg.strategy == "files_cumulative":
+        if scfg.strategy in ("files_cumulative", "files_boxset"):
             return run_files_series(cfg, scfg, **kwargs)
         return run_series(cfg, scfg, **kwargs)
     finally:

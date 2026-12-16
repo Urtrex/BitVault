@@ -122,3 +122,7 @@ backup_existing = true
 # Use TMDB/TVmaze episode runtimes as a fallback when mapping discs (default true;
 # set false to work entirely offline / without metadata requests).
 # metadata_mapping = true
+# Use documentation destination instead of the Plex Series library:
+# destination = 'docs'
+# Boxset/documentary without disc range labels (files matched sequentially):
+# strategy = 'files_boxset'

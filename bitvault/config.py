@@ -85,6 +85,7 @@ class SeriesConfig:
     use_disc_label_counts: bool = False
     match_by_duration: bool = False
     metadata_mapping: bool = True
+    destination: str = "series"  # "series" (default) or "docs"
 
 
 @dataclass
@@ -189,6 +190,7 @@ def load_config(path: str | Path) -> Config:
             use_disc_label_counts=bool(val.get("use_disc_label_counts", False)),
             match_by_duration=bool(val.get("match_by_duration", False)),
             metadata_mapping=bool(val.get("metadata_mapping", True)),
+            destination=str(val.get("destination", "series")).lower(),
         )
 
     ignore_folders = [str(x) for x in raw.get("movies", {}).get(
