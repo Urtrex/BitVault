@@ -39,6 +39,7 @@ from bitvault.overrides import (
 from bitvault.pipeline import run_job
 from bitvault.preflight import run_preflight
 from bitvault.preview import build_series_preview
+from bitvault.rename_plex import apply_rename_entries, build_rename_preview
 from bitvault.series_manager import (
     append_series_config, discover_source_shows, propose_series_config,
 )
@@ -251,6 +252,8 @@ class BitVaultGUI:
                    command=lambda: self._open_api_dialog(first_run=False)).pack(side="right")
         ttk.Button(meta_frame, text="Preflight check",
                    command=self._open_preflight_dialog).pack(side="right", padx=(0, 8))
+        ttk.Button(meta_frame, text="Plex names",
+                   command=self._open_plex_rename_dialog).pack(side="right", padx=(0, 8))
         self.metadata_status = tk.StringVar(value="")
         ttk.Label(meta_frame, textvariable=self.metadata_status,
                   style="SubHeader.TLabel").pack(side="right", padx=(0, 10))
@@ -1095,6 +1098,128 @@ class BitVaultGUI:
         dlg._bv_save_btn.configure(state="disabled")
         self._start_index_scan()
         self._series_load_candidates(dlg)
+
+    # ------------------------------------------------------- plex renames
+    def _open_plex_rename_dialog(self) -> None:
+        if self.cfg is None:
+            messagebox.showerror("Configuration", self.cfg_error or "No configuration")
+            return
+        existing = getattr(self, "_plex_rename_dlg", None)
+        try:
+            if existing is not None and existing.winfo_exists():
+                existing.lift()
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        dlg = tk.Toplevel(self.root)
+        self._plex_rename_dlg = dlg
+        dlg.title("Plex name corrections")
+        dlg.geometry("1100x620")
+        dlg.configure(bg=BG)
+        outer = ttk.Frame(dlg, style="TFrame", padding=12)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="Plex name corrections (dry-run preview)",
+                  style="Header.TLabel").pack(anchor="w")
+        ttk.Label(outer,
+                  text="Uses TMDB/TVmaze metadata to propose corrected movie/series names "
+                       "and episode titles. Nothing is renamed until you click Apply selected; "
+                       "a JSON manifest is saved in rename_logs/.",
+                  style="SubHeader.TLabel").pack(anchor="w", pady=(2, 8))
+        status_var = tk.StringVar(value="Building preview (metadata lookups are cached)...")
+        ttk.Label(outer, textvariable=status_var, style="SubHeader.TLabel").pack(
+            anchor="w", pady=(0, 6))
+        tf = ttk.Frame(outer, style="TFrame")
+        tf.pack(fill="both", expand=True)
+        cols = ("kind", "group", "old", "new", "note")
+        tree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="extended")
+        for c, title, w in (("kind", "Type", 95), ("group", "Show/Title", 150),
+                            ("old", "Current name", 250), ("new", "Proposed name", 320),
+                            ("note", "Note", 220)):
+            tree.heading(c, text=title)
+            tree.column(c, width=w, anchor="w", stretch=(c in ("old", "new", "note")))
+        tree.pack(side="left", fill="both", expand=True)
+        sb = ttk.Scrollbar(tf, orient="vertical", command=tree.yview)
+        sb.pack(side="right", fill="y")
+        tree.configure(yscrollcommand=sb.set)
+        dlg._bv_tree = tree
+        dlg._bv_status_var = status_var
+        dlg._bv_by_iid = {}
+        btns = ttk.Frame(outer, style="TFrame")
+        btns.pack(fill="x", pady=(10, 0))
+        ttk.Button(btns, text="Rebuild preview", style="Accent.TButton",
+                   command=lambda: self._plex_rename_build_async(dlg)).pack(side="left")
+        apply_btn = ttk.Button(btns, text="Apply selected",
+                               command=lambda: self._plex_rename_apply(dlg),
+                               state="disabled")
+        apply_btn.pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="Close", command=dlg.destroy).pack(side="right")
+        dlg._bv_apply_btn = apply_btn
+        tree.bind("<<TreeviewSelect>>", lambda _e: apply_btn.configure(
+            state="normal" if tree.selection() else "disabled"))
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        self._plex_rename_build_async(dlg)
+
+    def _plex_rename_build_async(self, dlg) -> None:
+        if self.cfg is None:
+            return
+        tree = dlg._bv_tree
+        for iid in tree.get_children():
+            tree.delete(iid)
+        dlg._bv_by_iid = {}
+        dlg._bv_apply_btn.configure(state="disabled")
+        dlg._bv_status_var.set("Building preview (metadata lookups are cached)...")
+
+        def worker():
+            try:
+                rows = build_rename_preview(self.cfg)
+                self.ui_queue.put(("plex_renames_ready", dlg, rows, None))
+            except Exception as exc:  # noqa: BLE001
+                self.ui_queue.put(("plex_renames_ready", dlg, [], str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_plex_renames_ready(self, dlg, rows, error) -> None:
+        try:
+            if not dlg.winfo_exists():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        tree = dlg._bv_tree
+        for iid in tree.get_children():
+            tree.delete(iid)
+        dlg._bv_by_iid = {}
+        if error:
+            dlg._bv_status_var.set(f"Error: {error}")
+            return
+        for idx, row in enumerate(rows):
+            iid = str(idx)
+            dlg._bv_by_iid[iid] = row
+            tree.insert("", "end", iid=iid, values=(
+                row.get("kind", ""), row.get("group", ""),
+                Path(row.get("old", "")).name,
+                Path(row.get("new", "")).name + (
+                    "  (folder + file)" if row.get("kind") == "movie" else ""),
+                row.get("note", "")))
+        dlg._bv_status_var.set(f"{len(rows)} proposed rename(s). Select rows and click "
+                               f"Apply selected (a manifest is saved).")
+
+    def _plex_rename_apply(self, dlg) -> None:
+        if self.cfg is None:
+            return
+        selected = [dlg._bv_by_iid[s] for s in dlg._bv_tree.selection()
+                    if s in dlg._bv_by_iid]
+        if not selected:
+            return
+        if not messagebox.askyesno(
+                "Apply selected renames",
+                f"Rename {len(selected)} selected item(s)? A JSON manifest will be saved.",
+                parent=dlg):
+            return
+        manifest = apply_rename_entries(self.cfg, selected, log=self._append_log)
+        if manifest:
+            self._append_log(f"Rename manifest saved: {manifest}")
+        dlg._bv_status_var.set(f"Applied {len(selected)} rename(s). Manifest: {manifest}")
+        self._plex_rename_build_async(dlg)
 
     # ------------------------------------------------------- preflight
     def _startup_key_test_worker(self) -> None:
@@ -2127,6 +2252,9 @@ class BitVaultGUI:
                 elif kind == "preview_ready":
                     _, dlg, key, result, error = msg
                     self._handle_preview_ready(dlg, key, result, error)
+                elif kind == "plex_renames_ready":
+                    _, dlg, rows, error = msg
+                    self._handle_plex_renames_ready(dlg, rows, error)
                 elif kind == "series_discovery_ready":
                     _, dlg, found, error = msg
                     self._handle_series_discovery(dlg, found, error)
