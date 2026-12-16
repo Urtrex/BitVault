@@ -118,6 +118,9 @@ class BitVaultGUI:
         self.worker: threading.Thread | None = None
         self.running = False
         self.current_id: str | None = None
+        self._drag_id: str | None = None
+        self._drag_start_y = 0
+        self._drag_moved = False
 
         self.results: list[dict] = []
         self.result_by_iid: dict[str, dict] = {}
@@ -228,6 +231,7 @@ class BitVaultGUI:
         try:
             if ICON_ICO.exists():
                 self.root.iconbitmap(str(ICON_ICO))
+                self.root.iconbitmap(default=str(ICON_ICO))
         except Exception:  # noqa: BLE001
             pass
 
@@ -331,17 +335,20 @@ class BitVaultGUI:
         # --- Queue ---
         q_frame = ttk.LabelFrame(left, text="2 · Queue", padding=10)
         q_frame.pack(fill="both", expand=True, pady=(10, 0))
-        qcols = ("source", "show", "mode", "status", "progress", "eta", "speed", "action")
+        qcols = ("order", "source", "show", "mode", "status", "progress", "eta",
+                 "speed", "action")
         self.tree = ttk.Treeview(q_frame, columns=qcols, show="headings", height=8,
                                  selectmode="browse")
-        qheads = {"source": "Source", "show": "Title", "mode": "Mode", "status": "Status",
-                  "progress": "Progress", "eta": "ETA", "speed": "Speed",
-                  "action": "Current action"}
-        qwidths = {"source": 135, "show": 130, "mode": 55, "status": 68,
-                   "progress": 100, "eta": 58, "speed": 70, "action": 185}
+        qheads = {"order": "#", "source": "Source", "show": "Title", "mode": "Mode",
+                  "status": "Status", "progress": "Progress", "eta": "ETA",
+                  "speed": "Speed", "action": "Current action"}
+        qwidths = {"order": 34, "source": 115, "show": 115, "mode": 48, "status": 62,
+                   "progress": 88, "eta": 52, "speed": 72, "action": 140}
         for c in qcols:
             self.tree.heading(c, text=qheads[c])
-            self.tree.column(c, width=qwidths[c], anchor="w", stretch=(c == "action"))
+            self.tree.column(c, width=qwidths[c],
+                             anchor=("center" if c == "order" else "w"),
+                             stretch=(c == "action"))
         self.tree.pack(side="left", fill="both", expand=True)
         qsb = ttk.Scrollbar(q_frame, orient="vertical", command=self.tree.yview)
         qsb.pack(side="right", fill="y")
@@ -361,7 +368,7 @@ class BitVaultGUI:
         self.down_btn.pack(side="left", padx=(6, 0))
         self.clear_btn = ttk.Button(qbtns, text="Clear finished", command=self._clear_done)
         self.clear_btn.pack(side="left", padx=(6, 0))
-        self.mode_btn = ttk.Button(qbtns, text="Toggle mode",
+        self.mode_btn = ttk.Button(qbtns, text="Run/Preview",
                                     command=self._toggle_selected_mode)
         self.mode_btn.pack(side="left", padx=(6, 0))
         self.retry_btn = ttk.Button(qbtns, text="Retry failed", command=self._retry_failed)
@@ -369,6 +376,14 @@ class BitVaultGUI:
         self.log_btn = ttk.Button(qbtns, text="Open log", command=self._open_selected_log)
         self.log_btn.pack(side="left", padx=(6, 0))
         self.tree.bind("<Double-1>", lambda _e: self._open_selected_log())
+        self.queue_hint = tk.StringVar(
+            value="Drag a row to reorder the queue, or click a row and use the buttons below.")
+        ttk.Label(left, textvariable=self.queue_hint, style="SubHeader.TLabel",
+                  justify="left", wraplength=700).pack(fill="x", pady=(6, 0))
+        self.tree.bind("<ButtonPress-1>", self._on_queue_drag_start)
+        self.tree.bind("<B1-Motion>", self._on_queue_drag_motion)
+        self.tree.bind("<ButtonRelease-1>", self._on_queue_drag_end)
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._update_buttons())
 
         # --- Run options ---
         opt_frame = ttk.LabelFrame(right, text="Run options", padding=10)
@@ -806,7 +821,7 @@ class BitVaultGUI:
         for key, scfg in self.cfg.series.items():
             already = any(
                 it.get("kind") == "series" and it.get("key") == key
-                and it.get("status") in ("waiting", "running")
+                and it.get("status") in ("waiting", "running", "stopped")
                 for it in self.items)
             if already:
                 skipped += 1
@@ -1896,9 +1911,17 @@ class BitVaultGUI:
                 return it
         return None
 
+    def _item_is_running(self, it: dict | None) -> bool:
+        return bool(it is not None and
+                    (it.get("status") == "running" or it.get("id") == self.current_id))
+
+    def _set_queue_hint(self, text: str) -> None:
+        if hasattr(self, "queue_hint"):
+            self.queue_hint.set(text)
+
     def _remove_selected(self) -> None:
         it = self._selected_item()
-        if not it or it.get("status") == "running" or it.get("id") == self.current_id:
+        if not it or self._item_is_running(it):
             return
         self.items = [x for x in self.items if x["id"] != it["id"]]
         self._save_queue()
@@ -1907,7 +1930,7 @@ class BitVaultGUI:
 
     def _toggle_selected_mode(self) -> None:
         it = self._selected_item()
-        if not it or it.get("status") == "running" or it.get("id") == self.current_id:
+        if not it or self._item_is_running(it):
             return
         new_mode = "run" if it.get("mode") == "dry-run" else "dry-run"
         it["mode"] = new_mode
@@ -1967,7 +1990,7 @@ class BitVaultGUI:
                 retried += 1
         represented = {it.get("key") for it in self.items
                        if it.get("kind") == "series"
-                       and it.get("status") in ("waiting", "running", "done")}
+                       and it.get("status") in ("waiting", "running", "done", "stopped")}
         added = 0
         for key in sorted(failed_keys):
             if key in represented:
@@ -2015,18 +2038,23 @@ class BitVaultGUI:
             messagebox.showerror("Open log", str(exc))
 
     def _move(self, delta: int) -> None:
-        if self.running:
-            return
         it = self._selected_item()
         if not it:
+            self._set_queue_hint("Select a task in the queue first.")
+            return
+        if self._item_is_running(it):
+            self._set_queue_hint("The running task cannot be moved. Select another row to reorder.")
             return
         i = self.items.index(it)
         j = i + delta
         if j < 0 or j >= len(self.items):
             return
-        self.items[i], self.items[j] = self.items[j], self.items[i]
+        if not self._move_item_to(it["id"], j):
+            return
         self._save_queue()
         self._refresh_tree(select_id=it["id"])
+        name = it.get("show") or it.get("source") or "task"
+        self._append_log(f"Moved '{name}' {'up' if delta < 0 else 'down'} to position {j + 1}.")
 
     def _clear_done(self) -> None:
         if self.running:
@@ -2036,11 +2064,139 @@ class BitVaultGUI:
         self._save_queue()
         self._refresh_tree()
 
+    def _move_item_to(self, item_id: str, target_index: int) -> bool:
+        if not self.items:
+            return False
+        current_index = next((i for i, item in enumerate(self.items)
+                              if item.get("id") == item_id), None)
+        if current_index is None:
+            return False
+        target_index = max(0, min(len(self.items) - 1, target_index))
+        if target_index == current_index:
+            return False
+        # Replace the list atomically so the queue worker never sees a half-updated order.
+        reordered = list(self.items)
+        item = reordered.pop(current_index)
+        reordered.insert(target_index, item)
+        self.items = reordered
+        return True
+
+    def _queue_drag_target_index(self, y: int) -> int | None:
+        children = self.tree.get_children()
+        if not children:
+            return None
+        target_iid = self.tree.identify_row(y)
+        if target_iid:
+            for idx, item in enumerate(self.items):
+                if item.get("id") == target_iid:
+                    return idx
+        first_box = self.tree.bbox(children[0])
+        last_box = self.tree.bbox(children[-1])
+        if first_box and y < first_box[1]:
+            return 0
+        if last_box and y > last_box[1] + last_box[3]:
+            return len(self.items) - 1
+        return None
+
+    def _on_queue_drag_start(self, event):
+        self._drag_id = None
+        self._drag_moved = False
+        region = self.tree.identify_region(event.x, event.y)
+        if region not in ("cell", "tree"):
+            return None
+        iid = self.tree.identify_row(event.y)
+        if not iid or not self.tree.exists(iid):
+            return None
+        item = next((x for x in self.items if x.get("id") == iid), None)
+        if item is None:
+            return None
+        self.tree.selection_set(iid)
+        self.tree.focus(iid)
+        if self._item_is_running(item):
+            self._update_buttons()
+            self._set_queue_hint("The running task cannot be moved. Select another row to reorder.")
+            return "break"
+        self._drag_id = iid
+        self._drag_start_y = event.y
+        self.tree.configure(cursor="fleur")
+        self._update_buttons()
+        return "break"
+
+    def _on_queue_drag_motion(self, event):
+        if not self._drag_id:
+            return None
+        if not self.tree.exists(self._drag_id):
+            self._drag_id = None
+            self.tree.configure(cursor="")
+            return None
+        if abs(event.y - self._drag_start_y) < 3 and not self._drag_moved:
+            return "break"
+        target_index = self._queue_drag_target_index(event.y)
+        if target_index is None:
+            return "break"
+        current_index = next((i for i, item in enumerate(self.items)
+                              if item.get("id") == self._drag_id), None)
+        if current_index is None or target_index == current_index:
+            return "break"
+        if self._move_item_to(self._drag_id, target_index):
+            self._drag_moved = True
+            self.tree.move(self._drag_id, "", target_index)
+            self.tree.selection_set(self._drag_id)
+            self.tree.see(self._drag_id)
+            self._set_queue_hint(
+                f"Moving task to position {target_index + 1} - release to drop.")
+        return "break"
+
+    def _on_queue_drag_end(self, event):
+        drag_id = self._drag_id
+        self._drag_id = None
+        try:
+            self.tree.configure(cursor="")
+        except Exception:  # noqa: BLE001
+            pass
+        if not drag_id:
+            return None
+        moved = self._drag_moved
+        self._drag_moved = False
+        if moved:
+            self._save_queue()
+            self._refresh_tree(select_id=drag_id)
+            item = next((x for x in self.items if x.get("id") == drag_id), None)
+            if item is not None:
+                pos = self.items.index(item) + 1
+                name = item.get("show") or item.get("source") or "task"
+                self._append_log(f"Reordered queue: moved '{name}' to position {pos}.")
+        else:
+            self._update_buttons()
+            self._update_queue_hint()
+        return "break"
+
+    def _update_queue_hint(self) -> None:
+        if not hasattr(self, "queue_hint") or getattr(self, "_drag_id", None):
+            return
+        sel = self._selected_item()
+        if sel is None:
+            if self.running:
+                self.queue_hint.set(
+                    "Queue is running: drag a waiting row to choose which task runs next.")
+            else:
+                self.queue_hint.set(
+                    "Drag a row to reorder the queue, or click a row and use the buttons below.")
+            return
+        status = sel.get("status", "waiting")
+        name = sel.get("show") or sel.get("source") or "task"
+        if self._item_is_running(sel):
+            self.queue_hint.set(
+                f"Running: {name}. The current task cannot be moved; drag another row to reorder.")
+        else:
+            self.queue_hint.set(
+                f"Selected: {name} ({status}). Drag the row to reorder, or use the buttons below.")
+
     def _refresh_tree(self, select_id: str | None = None) -> None:
         selected = select_id or (self.tree.selection()[0] if self.tree.selection() else None)
         for iid in self.tree.get_children():
             self.tree.delete(iid)
-        for it in self.items:
+        for position, it in enumerate(self.items, 1):
             total = it.get("total")
             done = int(it.get("processed") or 0)
             prog = self._progress_bar_text(done, total)
@@ -2053,8 +2209,8 @@ class BitVaultGUI:
             status = it.get("status", "waiting")
             tags = (status,) if status in ("done", "error", "running", "stopped") else ()
             self.tree.insert("", "end", iid=it["id"], tags=tags,
-                             values=(it.get("source", ""), it.get("show", ""), mode,
-                                     status, prog, eta, speed_text,
+                             values=(position, it.get("source", ""), it.get("show", ""),
+                                     mode, status, prog, eta, speed_text,
                                      it.get("action", "")))
         if selected and self.tree.exists(selected):
             self.tree.selection_set(selected)
@@ -2068,11 +2224,17 @@ class BitVaultGUI:
         self.pause_btn.configure(state="normal" if self.running else "disabled")
         if not self.running:
             self.pause_btn.configure(text="⏸ Pause")
-        state = "disabled" if self.running else "normal"
-        for b in (self.up_btn, self.down_btn, self.clear_btn, self.retry_btn):
-            b.configure(state=state)
-        for b in (self.remove_btn, self.mode_btn, self.log_btn):
-            b.configure(state="normal")
+        selected = self._selected_item()
+        has_selection = selected is not None
+        can_edit_selected = has_selection and not self._item_is_running(selected)
+        for b in (self.remove_btn, self.up_btn, self.down_btn, self.mode_btn):
+            b.configure(state="normal" if can_edit_selected else "disabled")
+        self.log_btn.configure(state="normal" if has_selection else "disabled")
+        has_done = any(it.get("status") == "done" for it in self.items)
+        self.clear_btn.configure(
+            state="normal" if (not self.running and has_done) else "disabled")
+        self.retry_btn.configure(state="normal" if not self.running else "disabled")
+        self._update_queue_hint()
 
     # -------------------------------------------------------------- logging
     def _append_log(self, line: str) -> None:
@@ -2100,6 +2262,16 @@ class BitVaultGUI:
     def _thread_progress(self, ev: dict) -> None:
         self.ui_queue.put(("progress", self.current_id, ev))
 
+    def _resume_stopped_items(self) -> int:
+        """Put stopped (interrupted) items back in the queue as waiting, in queue order."""
+        resumed = 0
+        for it in self.items:
+            if it.get("status") == "stopped":
+                it["status"] = "waiting"
+                it["action"] = "Resuming stopped task"
+                resumed += 1
+        return resumed
+
     def _start_queue(self) -> None:
         if self.running:
             return
@@ -2109,16 +2281,22 @@ class BitVaultGUI:
         if self.lock_error:
             messagebox.showerror("Already running", self.lock_error)
             return
-        if not any(it.get("status") == "waiting" for it in self.items):
+        if not any(it.get("status") in ("waiting", "stopped") for it in self.items):
             messagebox.showinfo("Queue", "There are no waiting tasks in the queue.")
             return
+        resumed = self._resume_stopped_items()
+        if resumed:
+            self._append_log(f"Resuming {resumed} stopped task(s) before continuing the queue.")
         self._save_settings()
+        self._save_queue()
         self.running = True
         self.stop_event.clear()
         self.pause_event.clear()
         self.pause_btn.configure(text="⏸ Pause")
         self._update_buttons()
         pending_ids = [it["id"] for it in self.items if it.get("status") == "waiting"]
+        if resumed:
+            self._refresh_tree()
         keep_awake = bool(self.keep_awake_var.get())
         after_action = self.after_action_var.get()
         only_success = bool(self.only_success_var.get())
@@ -2159,14 +2337,20 @@ class BitVaultGUI:
             self._thread_log("Sleep prevention enabled: the computer will stay awake while the queue runs.")
         try:
             state = StateStore(self.cfg.paths.state_db)
-            for item_id in pending_ids:
+            pending = set(pending_ids)
+            while pending:
                 while self.pause_event.is_set() and not self.stop_event.is_set():
                     time.sleep(0.3)
                 if self.stop_event.is_set():
                     break
-                item = next((x for x in self.items if x["id"] == item_id), None)
-                if item is None or item.get("status") != "waiting":
-                    continue
+                # Pick the next waiting task in the current queue order, so drag/button
+                # reordering also works while the queue is running.
+                item = next((x for x in self.items
+                             if x.get("id") in pending and x.get("status") == "waiting"), None)
+                if item is None:
+                    break
+                item_id = item["id"]
+                pending.discard(item_id)
                 self.current_id = item_id
                 self.ui_queue.put(("status", item_id, "running", "", None, 0))
                 kind = item.get("kind", "series")
@@ -2431,11 +2615,24 @@ class BitVaultGUI:
         self.root.destroy()
 
 
+def _set_windows_app_user_model_id() -> None:
+    """Give BitVault its own taskbar identity/icon on every Windows monitor."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "Urtrex.BitVault.DesktopApp")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:  # noqa: BLE001
         pass
+    _set_windows_app_user_model_id()
     root = tk.Tk()
     app = BitVaultGUI(root)
     try:
