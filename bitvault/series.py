@@ -308,6 +308,15 @@ def auto_remaining(state: dict) -> int:
     return total
 
 
+def make_task_for_episode(title: dict, dur: float, season: int, ep_start: int,
+                          ep_end: int, dest_index: DestShowIndex,
+                          backup_show_root: Path, scfg: SeriesConfig,
+                          show_dir: Path) -> EpisodeTask:
+    """Create a task for an explicit episode target (used for manual overrides)."""
+    return _make_auto_task(title, dur, season, ep_start, ep_end, dest_index,
+                           backup_show_root, scfg, show_dir)
+
+
 def _old_paths_for_range(dest_index: DestShowIndex, season: int,
                          ep_start: int, ep_end: int) -> list[Path]:
     """All existing non-MKV Plex files overlapping an episode range."""

@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 
 from bitvault.config import SeriesConfig, load_config
 from bitvault.metadata import (
@@ -29,7 +29,11 @@ from bitvault.metadata import (
     save_tmdb_api_key, scan_unconfigured_series, test_tmdb_key,
 )
 from bitvault.movies import run_movie_entry, scan_movie_entries
+from bitvault.overrides import (
+    discard_override, load_overrides, parse_assignment, save_overrides,
+)
 from bitvault.pipeline import run_job
+from bitvault.preview import build_series_preview
 from bitvault.power import AwakeGuard, perform_after_action
 from bitvault.state import StateStore
 from bitvault.tools import check_tools, resolve_tool
@@ -278,6 +282,8 @@ class BitVaultGUI:
         ttk.Button(row3, text="Add to queue", style="Accent.TButton",
                    command=self._add_selected_result).pack(side="left")
         ttk.Button(row3, text="Start all shows", command=self._start_all_shows).pack(
+            side="left", padx=(8, 0))
+        ttk.Button(row3, text="Mapping preview", command=self._open_mapping_preview).pack(
             side="left", padx=(8, 0))
 
         # --- Queue ---
@@ -745,6 +751,228 @@ class BitVaultGUI:
         else:
             messagebox.showinfo("Start all shows", "All configured shows are already queued or done.")
 
+    # ------------------------------------------------------- mapping preview
+    def _open_mapping_preview(self) -> None:
+        if self.cfg is None:
+            messagebox.showerror("Configuration", self.cfg_error or "No configuration")
+            return
+        if not self.cfg.series:
+            messagebox.showinfo("Mapping preview", "No configured TV shows found in config.toml.")
+            return
+        existing = getattr(self, "_preview_dlg", None)
+        try:
+            if existing is not None and existing.winfo_exists():
+                existing.lift()
+                return
+        except Exception:  # noqa: BLE001
+            pass
+
+        dlg = tk.Toplevel(self.root)
+        self._preview_dlg = dlg
+        dlg.title("Mapping preview")
+        dlg.geometry("1120x680")
+        dlg.configure(bg=BG)
+        outer = ttk.Frame(dlg, style="TFrame", padding=12)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="Mapping preview (dry-run)",
+                  style="Header.TLabel").pack(anchor="w")
+        ttk.Label(outer,
+                  text="Shows how each disc/title would be mapped. Nothing is encoded or "
+                       "changed. Overrides are stored locally in mapping_overrides.json.",
+                  style="SubHeader.TLabel").pack(anchor="w", pady=(2, 8))
+
+        top = ttk.Frame(outer, style="TFrame")
+        top.pack(fill="x", pady=(0, 8))
+        ttk.Label(top, text="Show:", style="TLabel").pack(side="left")
+        show_keys = list(self.cfg.series.keys())
+        show_var = tk.StringVar(value=show_keys[0])
+        combo = ttk.Combobox(top, textvariable=show_var, state="readonly", width=38,
+                             values=show_keys)
+        combo.pack(side="left", padx=(6, 8))
+        status_var = tk.StringVar(value="Select a show and click Build preview.")
+        ttk.Label(top, textvariable=status_var, style="SubHeader.TLabel").pack(
+            side="left", padx=(8, 0))
+
+        table_frame = ttk.Frame(outer, style="TFrame")
+        table_frame.pack(fill="both", expand=True)
+        cols = ("disc", "title", "duration", "target", "action", "note")
+        tree = ttk.Treeview(table_frame, columns=cols, show="headings",
+                            selectmode="browse")
+        heads = {"disc": "Disc", "title": "Title", "duration": "Duration",
+                 "target": "Target", "action": "Action", "note": "Note"}
+        widths = {"disc": 185, "title": 55, "duration": 65, "target": 255,
+                  "action": 85, "note": 360}
+        for c in cols:
+            tree.heading(c, text=heads[c])
+            tree.column(c, width=widths[c], anchor="w",
+                        stretch=(c in ("disc", "target", "note")))
+        tree.pack(side="left", fill="both", expand=True)
+        sb = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview)
+        sb.pack(side="right", fill="y")
+        tree.configure(yscrollcommand=sb.set)
+
+        dlg._bv_show_var = show_var
+        dlg._bv_combo = combo
+        dlg._bv_status_var = status_var
+        dlg._bv_tree = tree
+        dlg._bv_rows = []
+        dlg._bv_by_iid = {}
+        dlg._bv_loading = False
+
+        btns = ttk.Frame(outer, style="TFrame")
+        btns.pack(fill="x", pady=(10, 0))
+        build_btn = ttk.Button(btns, text="Build preview", style="Accent.TButton",
+                               command=lambda: self._preview_rebuild(dlg))
+        build_btn.pack(side="left")
+        ttk.Button(btns, text="Skip selected title",
+                   command=lambda: self._preview_set_override(dlg, "skip")).pack(
+            side="left", padx=(8, 0))
+        ttk.Button(btns, text="Assign selected to episode...",
+                   command=lambda: self._preview_assign_selected(dlg)).pack(
+            side="left", padx=(8, 0))
+        ttk.Button(btns, text="Clear override",
+                   command=lambda: self._preview_clear_override(dlg)).pack(
+            side="left", padx=(8, 0))
+        ttk.Button(btns, text="Close", command=dlg.destroy).pack(side="right")
+        dlg._bv_build_btn = build_btn
+
+        def on_show_change(_event=None):
+            self._preview_rebuild(dlg)
+
+        combo.bind("<<ComboboxSelected>>", on_show_change)
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        self._preview_rebuild(dlg)
+
+    def _preview_rebuild(self, dlg) -> None:
+        if self.cfg is None:
+            return
+        try:
+            if not dlg.winfo_exists():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        key = dlg._bv_show_var.get()
+        scfg = self.cfg.series.get(key)
+        if scfg is None:
+            return
+        tree = dlg._bv_tree
+        for iid in tree.get_children():
+            tree.delete(iid)
+        dlg._bv_rows = []
+        dlg._bv_by_iid = {}
+        dlg._bv_loading = True
+        dlg._bv_status_var.set("Building preview (scan cache is used where possible)...")
+        try:
+            dlg._bv_build_btn.configure(state="disabled")
+        except Exception:  # noqa: BLE001
+            pass
+
+        def worker():
+            try:
+                result = build_series_preview(self.cfg, scfg, self.hb, self.ffprobe)
+                self.ui_queue.put(("preview_ready", dlg, key, result, None))
+            except Exception as exc:  # noqa: BLE001
+                self.ui_queue.put(("preview_ready", dlg, key, None, str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_preview_ready(self, dlg, key: str, result: dict | None,
+                              error: str | None) -> None:
+        try:
+            if not dlg.winfo_exists():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        if dlg._bv_show_var.get() != key:
+            return
+        dlg._bv_loading = False
+        try:
+            dlg._bv_build_btn.configure(state="normal")
+        except Exception:  # noqa: BLE001
+            pass
+        tree = dlg._bv_tree
+        for iid in tree.get_children():
+            tree.delete(iid)
+        dlg._bv_rows = []
+        dlg._bv_by_iid = {}
+        if error:
+            dlg._bv_status_var.set(f"Error: {error}")
+            self._append_log(f"Mapping preview failed for '{key}': {error}")
+            return
+        rows = list((result or {}).get("rows") or [])
+        dlg._bv_rows = rows
+        for idx, row in enumerate(rows):
+            iid = str(idx)
+            dlg._bv_by_iid[iid] = row
+            dur = float(row.get("duration") or 0.0)
+            dur_text = f"{int(dur // 60):02d}:{int(dur % 60):02d}" if dur > 0 else ""
+            target = Path(row.get("target") or "").name if row.get("target") else ""
+            tree.insert("", "end", iid=iid, values=(
+                row.get("disc") or "-", row.get("key") or "-", dur_text,
+                target, row.get("action") or "", row.get("note") or ""))
+        msg = (result or {}).get("message") or ""
+        dlg._bv_status_var.set(f"{msg}  Rows: {len(rows)}")
+
+    def _preview_selected_row(self, dlg) -> dict | None:
+        sel = dlg._bv_tree.selection()
+        if not sel:
+            messagebox.showinfo("Mapping preview", "Select a title row first.", parent=dlg)
+            return None
+        row = dlg._bv_by_iid.get(sel[0])
+        if row is None or not row.get("key") or not row.get("disc"):
+            messagebox.showinfo("Mapping preview",
+                                "This row has no title/disc to override.", parent=dlg)
+            return None
+        return row
+
+    def _preview_set_override(self, dlg, value: str) -> None:
+        if self.cfg is None:
+            return
+        row = self._preview_selected_row(dlg)
+        if row is None:
+            return
+        show_key = dlg._bv_show_var.get()
+        overrides = load_overrides(self.cfg)
+        overrides.setdefault(show_key, {}).setdefault(row["disc"], {})[row["key"]] = value
+        save_overrides(self.cfg, overrides)
+        self._append_log(f"Mapping override saved: {show_key} / {row['disc']} / "
+                         f"title {row['key']} -> {value}")
+        self._preview_rebuild(dlg)
+
+    def _preview_assign_selected(self, dlg) -> None:
+        if self.cfg is None:
+            return
+        row = self._preview_selected_row(dlg)
+        if row is None:
+            return
+        value = simpledialog.askstring(
+            "Assign to episode",
+            "Target episode (e.g. S01E02 or S01E02-E03):",
+            initialvalue=f"S{int(row.get('season') or 1):02d}E{int(row.get('ep_start') or 1):02d}",
+            parent=dlg)
+        if value is None:
+            return
+        value = value.strip()
+        if parse_assignment(value) is None:
+            messagebox.showerror("Assign to episode",
+                                 "Use a valid target such as S01E02 or S01E02-E03.",
+                                 parent=dlg)
+            return
+        self._preview_set_override(dlg, value)
+
+    def _preview_clear_override(self, dlg) -> None:
+        if self.cfg is None:
+            return
+        row = self._preview_selected_row(dlg)
+        if row is None:
+            return
+        show_key = dlg._bv_show_var.get()
+        overrides = load_overrides(self.cfg)
+        discard_override(self.cfg, overrides, show_key, row["disc"], row["key"])
+        self._append_log(f"Mapping override cleared: {show_key} / {row['disc']} / "
+                         f"title {row['key']}")
+        self._preview_rebuild(dlg)
+
     # ------------------------------------------------------- metadata lookup
     def _start_metadata_lookup(self, res: dict) -> None:
         if self.cfg is None:
@@ -1208,6 +1436,9 @@ class BitVaultGUI:
                     self._append_log(f"ERROR while scanning library: {msg[1]}")
                 elif kind == "metadata_ready":
                     self._handle_metadata_ready(msg)
+                elif kind == "preview_ready":
+                    _, dlg, key, result, error = msg
+                    self._handle_preview_ready(dlg, key, result, error)
                 elif kind == "api_test_ready":
                     _, dlg, key, ok, msg_text = msg
                     try:

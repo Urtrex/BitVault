@@ -14,6 +14,7 @@ from .cache import MediaCache, ffprobe_duration_cached, scan_titles_cached
 from .config import Config, SeriesConfig
 from .handbrake import run_encode
 from .metadata import fetch_episode_runtimes
+from .overrides import apply_overrides, load_overrides
 from .power import AwakeGuard
 from .probe import verify_output
 from .series import (
@@ -172,6 +173,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
     show_dir = cfg.paths.series_dest / scfg.show
     backup_show_root = cfg.paths.backup_dir / "Series" / scfg.show
     dest_index = scan_dest_show(show_dir)
+    overrides = load_overrides(cfg)
     if dest_index.season_max:
         cumulative = build_cumulative(dest_index.season_max)
         log(f"Show '{scfg.show}': found {len(cumulative)} episodes in Plex "
@@ -284,6 +286,9 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                 else:
                     tasks = plan_disc_tasks(disc, titles, dest_index, cumulative,
                                             backup_show_root, scfg, show_dir)
+                tasks = apply_overrides(
+                    tasks, disc.label, scfg.source_folder, overrides,
+                    dest_index, backup_show_root, scfg, show_dir)
             except Exception as exc:  # noqa: BLE001
                 log(f"  ERROR: {exc}")
                 failures += 1
@@ -387,6 +392,9 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                 else:
                     tasks = plan_disc_tasks(disc, titles, dest_index, cumulative,
                                             backup_show_root, scfg, show_dir)
+                tasks = apply_overrides(
+                    tasks, disc.label, scfg.source_folder, overrides,
+                    dest_index, backup_show_root, scfg, show_dir)
             except Exception as exc:  # noqa: BLE001
                 log(f"[ERROR] planning {disc.label}: {exc}")
                 state.record_failure(disc.local_copy, 0, disc.label, str(exc))
@@ -658,7 +666,9 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                 pass
 
     show_dir = cfg.paths.series_dest / scfg.show
+    backup_show_root = cfg.paths.backup_dir / "Series" / scfg.show
     dest_index = scan_dest_show(show_dir)
+    overrides = load_overrides(cfg)
     cumulative = _cumulative_for_series(scfg, dest_index)
     if not cumulative:
         log(f"ERROR: no episode layout known for {scfg.show}.")
@@ -717,6 +727,9 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                            / _safe(disc["label"]))
                 tasks = _plan_files_disc(disc, hb, ffprobe, cumulative, scfg,
                                          show_dir, log_dir, cache=cache)
+                tasks = apply_overrides(
+                    tasks, disc["label"], scfg.source_folder, overrides,
+                    dest_index, backup_show_root, scfg, show_dir)
             except Exception as exc:  # noqa: BLE001
                 log(f"  ERROR: {exc}")
                 failures += 1
@@ -753,6 +766,9 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
         try:
             tasks = _plan_files_disc(disc, hb, ffprobe, cumulative, scfg,
                                      show_dir, log_dir, cache=cache)
+            tasks = apply_overrides(
+                tasks, disc["label"], scfg.source_folder, overrides,
+                dest_index, backup_show_root, scfg, show_dir)
         except Exception as exc:  # noqa: BLE001
             log(f"[ERROR] planning {disc['label']}: {exc}")
             state.record_failure(disc["folder"], 0, disc["label"], str(exc))
