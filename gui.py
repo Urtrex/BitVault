@@ -29,6 +29,7 @@ from bitvault.metadata import (
     MetadataClient, MetadataError, MetadataKeyMissing, derive_season_lengths,
     load_tmdb_api_key, query_from_name, sanitize_title_for_path,
     save_tmdb_api_key, scan_unconfigured_series, test_tmdb_key,
+    tmdb_key_source,
 )
 from bitvault.lock import LockError, SingleInstanceLock
 from bitvault.movies import run_movie_entry, scan_movie_entries
@@ -146,6 +147,8 @@ class BitVaultGUI:
             self._start_index_scan()
             if "--self-test" not in sys.argv:
                 threading.Thread(target=self._startup_validation_worker,
+                                 daemon=True).start()
+                threading.Thread(target=self._startup_key_test_worker,
                                  daemon=True).start()
                 self.root.after(700, self._maybe_prompt_metadata_setup)
 
@@ -466,8 +469,10 @@ class BitVaultGUI:
         if self.cfg is None:
             self.metadata_status.set("")
             return
-        if load_tmdb_api_key(self.cfg):
-            self.metadata_status.set("Metadata: TMDB + TVmaze ready")
+        key = load_tmdb_api_key(self.cfg)
+        if key:
+            source = tmdb_key_source(self.cfg)
+            self.metadata_status.set(f"Metadata: TMDB + TVmaze ready ({source})")
         elif self.cfg.metadata.tvmaze_fallback:
             self.metadata_status.set("Metadata: TVmaze only (no TMDB key)")
         else:
@@ -1092,6 +1097,18 @@ class BitVaultGUI:
         self._series_load_candidates(dlg)
 
     # ------------------------------------------------------- preflight
+    def _startup_key_test_worker(self) -> None:
+        if self.cfg is None:
+            return
+        key = load_tmdb_api_key(self.cfg)
+        if not key:
+            return
+        try:
+            ok, msg = test_tmdb_key(self.cfg, key)
+        except Exception as exc:  # noqa: BLE001
+            ok, msg = False, str(exc)
+        self.ui_queue.put(("startup_key_test", ok, msg, tmdb_key_source(self.cfg)))
+
     def _startup_validation_worker(self) -> None:
         if self.cfg is None:
             return
@@ -2116,6 +2133,13 @@ class BitVaultGUI:
                 elif kind == "series_proposal_ready":
                     _, dlg, folder, rid, proposal, error = msg
                     self._handle_series_proposal(dlg, folder, rid, proposal, error)
+                elif kind == "startup_key_test":
+                    _, key_ok, key_msg, key_src = msg
+                    if key_ok:
+                        self._append_log(f"TMDB key check OK ({key_src}).")
+                    else:
+                        self._append_log(f"TMDB key check FAILED ({key_src}): {key_msg}")
+                        self.metadata_status.set("Metadata: TMDB key problem — see log")
                 elif kind == "startup_preflight":
                     checks = msg[1]
                     ok = sum(1 for c in checks if getattr(c, "status", "") == "ok")
@@ -2144,7 +2168,7 @@ class BitVaultGUI:
                     save_btn = dlg._bv_save_btn
                     result = dlg._bv_result
                     if ok:
-                        status_var.set("✓ " + msg_text + " Saved locally to secrets.json.")
+                        status_var.set("✓ " + msg_text + " Saved locally securely.")
                         status_lbl.configure(fg=GREEN)
                         save_tmdb_api_key(self.cfg.metadata.secrets_file, key)
                         self.cfg.metadata.tmdb_api_key = key
@@ -2152,7 +2176,8 @@ class BitVaultGUI:
                         self._save_settings()
                         self._update_metadata_status()
                         result["saved"] = True
-                        self._append_log("TMDB key tested successfully and saved locally (secrets.json).")
+                        self._append_log("TMDB key tested successfully and saved locally "
+                                         f"({tmdb_key_source(self.cfg)}).")
                         dlg.after(900, dlg.destroy)
                     else:
                         status_var.set("✗ " + msg_text)

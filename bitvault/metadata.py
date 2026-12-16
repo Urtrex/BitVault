@@ -92,7 +92,7 @@ def clean_title_query(name: str) -> str:
     return text or name.strip()
 
 
-def save_tmdb_api_key(secrets_file: Path, key: str) -> None:
+def _save_secrets_file(secrets_file: Path, key: str) -> None:
     data: dict = {}
     try:
         if secrets_file.exists():
@@ -104,10 +104,45 @@ def save_tmdb_api_key(secrets_file: Path, key: str) -> None:
     secrets_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+def save_tmdb_api_key(secrets_file: Path, key: str) -> None:
+    value = (key or "").strip()
+    from . import secrets as _secrets
+    stored = _secrets.save_secret("TMDB_API_KEY", value)
+    # Keep an existing local secrets.json in sync (it may still hold the key
+    # for backwards compatibility); for new installations only Credential
+    # Manager is used when available.
+    if not stored or secrets_file.exists():
+        _save_secrets_file(secrets_file, value)
+
+
+def tmdb_key_source(cfg: Config) -> str:
+    env = os.environ.get("BITVAULT_TMDB_API_KEY")
+    if env and env.strip():
+        return "environment variable"
+    from . import secrets as _secrets
+    if _secrets.load_secret("TMDB_API_KEY"):
+        return "Windows Credential Manager"
+    secrets_file = cfg.metadata.secrets_file
+    try:
+        if secrets_file.exists():
+            key = str(json.loads(secrets_file.read_text(encoding="utf-8")).get("tmdb_api_key") or "")
+            if key.strip():
+                return "secrets.json"
+    except Exception:  # noqa: BLE001
+        pass
+    if (cfg.metadata.tmdb_api_key or "").strip():
+        return "config.toml / metadata config"
+    return "not configured"
+
+
 def load_tmdb_api_key(cfg: Config) -> str:
     env = os.environ.get("BITVAULT_TMDB_API_KEY")
     if env and env.strip():
         return env.strip()
+    from . import secrets as _secrets
+    cred_key = _secrets.load_secret("TMDB_API_KEY")
+    if cred_key:
+        return cred_key
     secrets_file = cfg.metadata.secrets_file
     try:
         if secrets_file.exists():
