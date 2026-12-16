@@ -17,8 +17,9 @@ from .power import AwakeGuard
 from .probe import ffprobe_json, verify_output
 from .series import (
     DISC_RE, DestShowIndex, DiscJob, EpisodeTask, PlanningError,
-    auto_remaining, build_cumulative, discover_discs, plan_auto_disc_tasks,
-    plan_disc_tasks, prepare_auto_state, scan_dest_show,
+    all_episodes_complete, auto_remaining, auto_show_complete, build_cumulative,
+    discover_discs, plan_auto_disc_tasks, plan_disc_tasks, prepare_auto_state,
+    scan_dest_show,
 )
 from .state import StateStore
 from .transfer import atomic_copy, permanent_delete, verify_size
@@ -181,6 +182,23 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
     else:
         log(f"ERROR: no existing episodes found in {show_dir} and no season_lengths configured.")
         return False
+    is_auto = scfg.strategy == "disc_auto"
+    if is_auto and scfg.match_by_duration:
+        complete = auto_show_complete(dest_index)
+    else:
+        complete = all_episodes_complete(dest_index, cumulative)
+    if complete:
+        emit(event="job_start", total_episodes=len(cumulative), discs=0,
+             show=scfg.show, mode="dry_run" if dry_run else "run")
+        log(f"Show '{scfg.show}': all {len(cumulative)} episode(s) already present "
+            f"as MKV; skipping show without copying or scanning discs.")
+        emit(event="episode", status="skip",
+             target=f"all {len(cumulative)} episode(s) already complete",
+             label="", units=len(cumulative))
+        log(f"\nSummary: 0 placed, {len(cumulative)} skipped, 0 error(s).")
+        emit(event="job_end", success=0, skipped=len(cumulative), failures=0,
+             stopped=False)
+        return True
     try:
         discs = discover_discs(cfg, scfg, max_discs=max_discs, only_discs=only_discs)
     except PlanningError as exc:
@@ -189,7 +207,14 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
     if not discs:
         log("ERROR: no disc folders found.")
         return False
-    is_auto = scfg.strategy == "disc_auto"
+    pre_skipped: dict[int, list[tuple[int, int]]] = {}
+    if not is_auto:
+        for idx, disc in enumerate(discs):
+            if disc.start < 1 or disc.end < disc.start or disc.end > len(cumulative):
+                continue
+            expected = cumulative[disc.start - 1:disc.end]
+            if expected and all_episodes_complete(dest_index, expected):
+                pre_skipped[idx] = expected
     auto_state = None
     dest_durations: dict[Path, float] = {}
     if is_auto:
@@ -224,9 +249,13 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
 
     if dry_run:
         auto_aborted_dry: set = set()
-        for disc in discs:
+        for i, disc in enumerate(discs):
             if is_auto and disc.season in auto_aborted_dry:
                 log(f"\nDisc {disc.label}: skipped (earlier error in this season).")
+                continue
+            if i in pre_skipped:
+                n = len(pre_skipped[i])
+                log(f"\nDisc {disc.label}: skipped ({n} episode(s) already present as MKV).")
                 continue
             log(f"\nDisc {disc.label}  ({disc.source.name})")
             try:
@@ -273,6 +302,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
     copy_futures: dict[int, object] = {}
 
     def submit_copy(i: int) -> None:
+        while i < len(discs) and i in pre_skipped:
+            i += 1
         if i < len(discs) and i not in copy_futures:
             d = discs[i]
             copy_futures[i] = copy_pool.submit(atomic_copy, d.source, d.local_copy)
@@ -285,6 +316,16 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                 stopped = True
                 log("Stop requested; run stopped before the next disc starts.")
                 break
+            if i in pre_skipped:
+                expected = pre_skipped[i]
+                log(f"\nDisc {disc.label}: skipped ({len(expected)} episode(s) "
+                    f"already present as MKV).")
+                skipped += len(expected)
+                emit(event="episode", status="skip",
+                     target=f"{len(expected)} episode(s) already present",
+                     label=disc.label, units=len(expected))
+                emit(event="disc_done", label=disc.label, ok=True)
+                continue
             if i not in copy_futures:
                 submit_copy(i)
             if is_auto and disc.season in auto_aborted:
@@ -527,16 +568,15 @@ def _discover_file_discs(cfg: Config, scfg: SeriesConfig,
     return discs
 
 
-def _cumulative_for(cfg: Config, scfg: SeriesConfig,
-                    show_dir: Path) -> list[tuple[int, int]]:
+def _cumulative_for_series(scfg: SeriesConfig,
+                           dest_index: DestShowIndex) -> list[tuple[int, int]]:
     if scfg.season_lengths:
         out: list[tuple[int, int]] = []
         for season, length in enumerate(scfg.season_lengths, start=1):
             for ep in range(1, length + 1):
                 out.append((season, ep))
         return out
-    idx = scan_dest_show(show_dir)
-    return build_cumulative(idx.season_max)
+    return build_cumulative(dest_index.season_max)
 
 
 def _plan_files_disc(disc: dict, hb: str, ffprobe: str,
@@ -598,10 +638,23 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                 pass
 
     show_dir = cfg.paths.series_dest / scfg.show
-    cumulative = _cumulative_for(cfg, scfg, show_dir)
+    dest_index = scan_dest_show(show_dir)
+    cumulative = _cumulative_for_series(scfg, dest_index)
     if not cumulative:
         log(f"ERROR: no episode layout known for {scfg.show}.")
         return False
+    if all_episodes_complete(dest_index, cumulative):
+        emit(event="job_start", total_episodes=len(cumulative), discs=0,
+             show=scfg.show, mode="dry_run" if dry_run else "run")
+        log(f"Show '{scfg.show}': all {len(cumulative)} episode(s) already present "
+            f"as MKV; skipping show without copying or scanning discs.")
+        emit(event="episode", status="skip",
+             target=f"all {len(cumulative)} episode(s) already complete",
+             label="", units=len(cumulative))
+        log(f"\nSummary: 0 placed, {len(cumulative)} skipped, 0 error(s).")
+        emit(event="job_end", success=0, skipped=len(cumulative), failures=0,
+             stopped=False)
+        return True
     try:
         discs = _discover_file_discs(cfg, scfg, max_discs=max_discs, only_discs=only_discs)
     except PlanningError as exc:
@@ -610,6 +663,14 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
     if not discs:
         log("ERROR: no disc folders found.")
         return False
+    pre_skipped: dict[int, list[tuple[int, int]]] = {}
+    for idx, disc in enumerate(discs):
+        start, end = disc["start"], disc["end"]
+        if start < 1 or end < start or end > len(cumulative):
+            continue
+        expected = cumulative[start - 1:end]
+        if expected and all_episodes_complete(dest_index, expected):
+            pre_skipped[idx] = expected
     log(f"Show '{scfg.show}': {len(cumulative)} episodes expected, "
         f"{len(discs)} disc folder(s) found.")
     emit(event="job_start", total_episodes=len(cumulative), discs=len(discs),
@@ -625,7 +686,11 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
     work_root = cfg.paths.work_dir / "work" / _safe(scfg.show)
 
     if dry_run:
-        for disc in discs:
+        for i, disc in enumerate(discs):
+            if i in pre_skipped:
+                n = len(pre_skipped[i])
+                log(f"\nDisc {disc['label']}: skipped ({n} episode(s) already present as MKV).")
+                continue
             log(f"\nDisc {disc['label']}  (range {disc['start']}-{disc['end']})")
             try:
                 log_dir = (cfg.paths.log_dir / _safe(scfg.show) / "_dryrun"
@@ -652,6 +717,15 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
             stopped = True
             log("Stop requested; run stopped before the next disc starts.")
             break
+        if i in pre_skipped:
+            expected = pre_skipped[i]
+            log(f"\nDisc {disc['label']}: skipped ({len(expected)} episode(s) "
+                f"already present as MKV).")
+            skipped += len(expected)
+            emit(event="episode", status="skip",
+                 target=f"{len(expected)} episode(s) already present",
+                 label=disc["label"], units=len(expected))
+            continue
         log(f"\n=== Disc {disc['label']} ===")
         emit(event="disc_start", label=disc["label"], index=i + 1,
              count=len(discs))

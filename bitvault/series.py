@@ -112,6 +112,38 @@ def build_cumulative(season_max: dict[int, int]) -> list[tuple[int, int]]:
     return out
 
 
+def completed_episodes(dest_index: DestShowIndex) -> set[tuple[int, int]]:
+    """Return (season, episode) pairs already present as HEVC-era .mkv targets.
+
+    Old .mp4 files are intentionally ignored: those still need to be replaced.
+    Multi-episode files such as S01E16-E17.mkv cover their whole range.
+    """
+    done: set[tuple[int, int]] = set()
+    for f in dest_index.files:
+        if f.path.suffix.lower() != ".mkv":
+            continue
+        for ep in range(f.ep_start, f.ep_end + 1):
+            done.add((f.season, ep))
+    return done
+
+
+def missing_episodes(dest_index: DestShowIndex,
+                     episodes: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    done = completed_episodes(dest_index)
+    return [ep for ep in episodes if ep not in done]
+
+
+def all_episodes_complete(dest_index: DestShowIndex,
+                          episodes: list[tuple[int, int]]) -> bool:
+    return bool(episodes) and not missing_episodes(dest_index, episodes)
+
+
+def auto_show_complete(dest_index: DestShowIndex) -> bool:
+    """For disc_auto shows every existing destination episode is already .mkv."""
+    return bool(dest_index.files) and all(
+        f.path.suffix.lower() == ".mkv" for f in dest_index.files)
+
+
 def discover_discs(cfg: Config, scfg: SeriesConfig,
                    max_discs: int | None = None,
                    only_discs: set[int] | None = None) -> list[DiscJob]:
