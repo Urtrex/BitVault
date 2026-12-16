@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -37,6 +38,9 @@ from bitvault.overrides import (
 from bitvault.pipeline import run_job
 from bitvault.preflight import run_preflight
 from bitvault.preview import build_series_preview
+from bitvault.series_manager import (
+    append_series_config, discover_source_shows, propose_series_config,
+)
 from bitvault.power import AwakeGuard, perform_after_action
 from bitvault.state import StateStore
 from bitvault.tools import check_tools, resolve_tool
@@ -309,6 +313,8 @@ class BitVaultGUI:
         ttk.Button(row3, text="Start all shows", command=self._start_all_shows).pack(
             side="left", padx=(8, 0))
         ttk.Button(row3, text="Mapping preview", command=self._open_mapping_preview).pack(
+            side="left", padx=(8, 0))
+        ttk.Button(row3, text="Series manager", command=self._open_series_manager).pack(
             side="left", padx=(8, 0))
 
         # --- Queue ---
@@ -806,6 +812,284 @@ class BitVaultGUI:
             self._start_queue()
         else:
             messagebox.showinfo("Start all shows", "All configured shows are already queued or done.")
+
+    # ------------------------------------------------------- series manager
+    def _open_series_manager(self) -> None:
+        if self.cfg is None:
+            messagebox.showerror("Configuration", self.cfg_error or "No configuration")
+            return
+        existing = getattr(self, "_manager_dlg", None)
+        try:
+            if existing is not None and existing.winfo_exists():
+                existing.lift()
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        dlg = tk.Toplevel(self.root)
+        self._manager_dlg = dlg
+        dlg.title("Series manager")
+        dlg.geometry("1080x720")
+        dlg.configure(bg=BG)
+        outer = ttk.Frame(dlg, style="TFrame", padding=12)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="Series manager", style="Header.TLabel").pack(anchor="w")
+        ttk.Label(outer,
+                  text="Detect new source folders, review the proposed configuration and "
+                       "append it to config.toml.",
+                  style="SubHeader.TLabel").pack(anchor="w", pady=(2, 8))
+        top = ttk.Frame(outer, style="TFrame")
+        top.pack(fill="x")
+        refresh_btn = ttk.Button(top, text="Refresh list",
+                                 command=lambda: self._series_load_candidates(dlg))
+        refresh_btn.pack(side="left")
+        status_var = tk.StringVar(value="Scanning source folders...")
+        ttk.Label(top, textvariable=status_var,
+                  style="SubHeader.TLabel").pack(side="left", padx=(10, 0))
+        dlg._bv_status_var = status_var
+        dlg._bv_refresh_btn = refresh_btn
+
+        tf = ttk.Frame(outer, style="TFrame")
+        tf.pack(fill="x", pady=(8, 6))
+        cols = ("folder", "layout", "plex")
+        tree = ttk.Treeview(tf, columns=cols, show="headings", height=5,
+                            selectmode="browse")
+        for c, title, w in (("folder", "Source folder", 380),
+                            ("layout", "Detected layout", 250),
+                            ("plex", "Existing Plex show", 260)):
+            tree.heading(c, text=title)
+            tree.column(c, width=w, anchor="w", stretch=(c == "folder"))
+        tree.pack(side="left", fill="x", expand=True)
+        sb = ttk.Scrollbar(tf, orient="vertical", command=tree.yview)
+        sb.pack(side="right", fill="y")
+        tree.configure(yscrollcommand=sb.set)
+        dlg._bv_tree = tree
+        dlg._bv_candidates = {}
+        dlg._bv_proposal = None
+        dlg._bv_request_id = 0
+
+        form = ttk.LabelFrame(outer, text="Proposal (editable)", padding=10)
+        form.pack(fill="both", expand=True, pady=(6, 0))
+        fvars: dict[str, tk.StringVar] = {}
+        dlg._bv_form = fvars
+        for key, default in (
+                ("show", ""), ("strategy", "files_cumulative"),
+                ("min_episode_minutes", "15"), ("max_episode_minutes", "65"),
+                ("typical_episode_minutes", "0"), ("skip_disc_labels", ""),
+                ("season_lengths", "")):
+            fvars[key] = tk.StringVar(value=default)
+        grid = ttk.Frame(form, style="Panel.TFrame")
+        grid.pack(fill="x")
+        ttk.Label(grid, text="Show name:", style="Panel.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Entry(grid, textvariable=fvars["show"], width=42).grid(
+            row=0, column=1, columnspan=3, sticky="w", padx=(4, 12), pady=3)
+        ttk.Label(grid, text="Strategy:", style="Panel.TLabel").grid(row=0, column=4, sticky="w")
+        ttk.Combobox(grid, textvariable=fvars["strategy"], state="readonly", width=20,
+                     values=["disc_cumulative", "files_cumulative", "disc_auto"]).grid(
+            row=0, column=5, sticky="w", padx=(4, 0), pady=3)
+        ttk.Label(grid, text="Min episode min:", style="Panel.TLabel").grid(row=1, column=0, sticky="w")
+        ttk.Entry(grid, textvariable=fvars["min_episode_minutes"], width=8).grid(
+            row=1, column=1, sticky="w", padx=(4, 12), pady=3)
+        ttk.Label(grid, text="Max episode min:", style="Panel.TLabel").grid(row=1, column=2, sticky="w")
+        ttk.Entry(grid, textvariable=fvars["max_episode_minutes"], width=8).grid(
+            row=1, column=3, sticky="w", padx=(4, 12), pady=3)
+        ttk.Label(grid, text="Typical episode min:", style="Panel.TLabel").grid(row=1, column=4, sticky="w")
+        ttk.Entry(grid, textvariable=fvars["typical_episode_minutes"], width=10).grid(
+            row=1, column=5, sticky="w", padx=(4, 0), pady=3)
+        ttk.Label(grid, text="Skip disc labels (comma):", style="Panel.TLabel").grid(row=2, column=0, sticky="w")
+        ttk.Entry(grid, textvariable=fvars["skip_disc_labels"], width=28).grid(
+            row=2, column=1, columnspan=2, sticky="w", padx=(4, 12), pady=3)
+        ttk.Label(grid, text="Season lengths (comma):", style="Panel.TLabel").grid(row=2, column=3, columnspan=2, sticky="w")
+        ttk.Entry(grid, textvariable=fvars["season_lengths"], width=20).grid(
+            row=2, column=5, sticky="w", padx=(4, 0), pady=3)
+        bools = [("backup_existing", "Backup existing", True),
+                 ("prefer_surround_audio", "Prefer surround audio", False),
+                 ("match_by_duration", "Match by duration", False),
+                 ("use_disc_label_counts", "Use disc label counts", False),
+                 ("metadata_mapping", "Metadata mapping", True)]
+        dlg._bv_bool_vars = {}
+        checks = ttk.Frame(form, style="Panel.TFrame")
+        checks.pack(fill="x", pady=(6, 0))
+        for key, label, default in bools:
+            var = tk.BooleanVar(value=default)
+            dlg._bv_bool_vars[key] = var
+            ttk.Checkbutton(checks, text=label, variable=var).pack(side="left", padx=(0, 12))
+        notes = tk.Text(form, height=5, wrap="word", bg=BG_INPUT, fg=FG,
+                        font=("Segoe UI", 9), relief="flat", padx=8, pady=6,
+                        state="disabled")
+        notes.pack(fill="both", expand=True, pady=(8, 0))
+        dlg._bv_notes = notes
+
+        btns = ttk.Frame(outer, style="TFrame")
+        btns.pack(fill="x", pady=(10, 0))
+        save_btn = ttk.Button(btns, text="Save to config.toml", style="Accent.TButton",
+                              command=lambda: self._series_save(dlg), state="disabled")
+        save_btn.pack(side="left")
+        ttk.Button(btns, text="Close", command=dlg.destroy).pack(side="right")
+        dlg._bv_save_btn = save_btn
+        tree.bind("<<TreeviewSelect>>", lambda _e: self._series_on_select(dlg))
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        self._series_load_candidates(dlg)
+
+    def _series_load_candidates(self, dlg) -> None:
+        if self.cfg is None:
+            return
+        try:
+            if not dlg.winfo_exists():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        dlg._bv_status_var.set("Scanning source folders...")
+        dlg._bv_refresh_btn.configure(state="disabled")
+
+        def worker():
+            try:
+                found = discover_source_shows(self.cfg)
+                self.ui_queue.put(("series_discovery_ready", dlg, found, None))
+            except Exception as exc:  # noqa: BLE001
+                self.ui_queue.put(("series_discovery_ready", dlg, [], str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_series_discovery(self, dlg, found: list, error: str | None) -> None:
+        try:
+            if not dlg.winfo_exists():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        dlg._bv_refresh_btn.configure(state="normal")
+        tree = dlg._bv_tree
+        for iid in tree.get_children():
+            tree.delete(iid)
+        dlg._bv_candidates = {}
+        if error:
+            dlg._bv_status_var.set(f"Error: {error}")
+            return
+        for idx, item in enumerate(found):
+            iid = str(idx)
+            dlg._bv_candidates[iid] = item
+            layout = (f"{item.get('quick_strategy')} · {item.get('media_count')} media"
+                      + (f" · max ep {item.get('max_episode')}"
+                         if item.get("max_episode") else ""))
+            tree.insert("", "end", iid=iid, values=(
+                item.get("source_folder", ""), layout,
+                item.get("existing_show") or "-"))
+        if found:
+            dlg._bv_status_var.set(f"{len(found)} new source folder(s) detected. "
+                                   f"Select one to analyze.")
+        else:
+            dlg._bv_status_var.set("No new TV-like source folders detected.")
+
+    def _series_on_select(self, dlg) -> None:
+        if self.cfg is None:
+            return
+        sel = dlg._bv_tree.selection()
+        if not sel:
+            return
+        cand = dlg._bv_candidates.get(sel[0])
+        if cand is None:
+            return
+        folder = cand["source_folder"]
+        dlg._bv_request_id += 1
+        rid = dlg._bv_request_id
+        dlg._bv_save_btn.configure(state="disabled")
+        dlg._bv_status_var.set(f"Analyzing '{folder}' (sample scan in progress)...")
+
+        def worker():
+            try:
+                proposal = propose_series_config(
+                    self.cfg, folder, self.hb, self.ffprobe)
+                self.ui_queue.put(("series_proposal_ready", dlg, folder, rid, proposal, None))
+            except Exception as exc:  # noqa: BLE001
+                self.ui_queue.put(("series_proposal_ready", dlg, folder, rid, None, str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_series_proposal(self, dlg, folder: str, rid: int,
+                                proposal: dict | None, error: str | None) -> None:
+        try:
+            if not dlg.winfo_exists():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        if rid != dlg._bv_request_id:
+            return
+        if error:
+            dlg._bv_status_var.set(f"Error analyzing '{folder}': {error}")
+            return
+        if not proposal:
+            return
+        dlg._bv_proposal = proposal
+        f = dlg._bv_form
+        f["show"].set(str(proposal.get("show") or folder))
+        f["strategy"].set(str(proposal.get("strategy") or "files_cumulative"))
+        f["min_episode_minutes"].set(f"{float(proposal.get('min_episode_minutes', 15)):g}")
+        f["max_episode_minutes"].set(f"{float(proposal.get('max_episode_minutes', 65)):g}")
+        f["typical_episode_minutes"].set(
+            f"{float(proposal.get('typical_episode_minutes', 0) or 0):g}")
+        f["skip_disc_labels"].set(", ".join(proposal.get("skip_disc_labels") or []))
+        f["season_lengths"].set(", ".join(str(x) for x in proposal.get("season_lengths") or []))
+        for key, var in dlg._bv_bool_vars.items():
+            var.set(bool(proposal.get(key, False)))
+        notes = dlg._bv_notes
+        notes.configure(state="normal")
+        notes.delete("1.0", "end")
+        notes.insert("end", "\n".join(proposal.get("notes") or []))
+        notes.configure(state="disabled")
+        dlg._bv_status_var.set(f"Proposal ready for '{folder}'. Review and save.")
+        dlg._bv_save_btn.configure(state="normal")
+
+    def _series_save(self, dlg) -> None:
+        if self.cfg is None:
+            return
+        sel = dlg._bv_tree.selection()
+        if not sel:
+            messagebox.showinfo("Series manager", "Select a source folder first.",
+                                parent=dlg)
+            return
+        cand = dlg._bv_candidates.get(sel[0])
+        if cand is None:
+            return
+        folder = cand["source_folder"]
+        f = dlg._bv_form
+        try:
+            show = f["show"].get().strip()
+            if not show:
+                raise ValueError("Show name cannot be empty.")
+            strategy = f["strategy"].get().strip()
+            if strategy not in ("disc_cumulative", "files_cumulative", "disc_auto"):
+                raise ValueError("Invalid strategy.")
+            min_ep = float(f["min_episode_minutes"].get().strip())
+            max_ep = float(f["max_episode_minutes"].get().strip())
+            typical = float(f["typical_episode_minutes"].get().strip() or "0")
+            if min_ep <= 0 or max_ep < min_ep or typical < 0:
+                raise ValueError("Invalid min/max/typical episode minutes.")
+            labels = [x.strip() for x in f["skip_disc_labels"].get().split(",")
+                      if x.strip()]
+            raw_lengths = re.split(r"[,\s]+", f["season_lengths"].get().strip())
+            lengths = [int(x) for x in raw_lengths if x]
+            if any(x < 1 for x in lengths):
+                raise ValueError("Season lengths must be positive integers.")
+            proposal = {
+                "show": show, "strategy": strategy,
+                "min_episode_minutes": min_ep, "max_episode_minutes": max_ep,
+                "typical_episode_minutes": typical,
+                "skip_disc_labels": labels, "season_lengths": lengths,
+            }
+            for key, var in dlg._bv_bool_vars.items():
+                proposal[key] = bool(var.get())
+            append_series_config(self.cfg, folder, proposal)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Save series", str(exc), parent=dlg)
+            return
+        try:
+            self.cfg = load_config(CONFIG_PATH)
+        except Exception as exc:  # noqa: BLE001
+            self._append_log(f"Saved config.toml but reload failed: {exc}")
+        self._append_log(f"Series added to config.toml: '{folder}' -> '{show}' ({strategy}).")
+        dlg._bv_status_var.set(f"Saved '{folder}' to config.toml.")
+        dlg._bv_save_btn.configure(state="disabled")
+        self._start_index_scan()
+        self._series_load_candidates(dlg)
 
     # ------------------------------------------------------- preflight
     def _startup_validation_worker(self) -> None:
@@ -1826,6 +2110,12 @@ class BitVaultGUI:
                 elif kind == "preview_ready":
                     _, dlg, key, result, error = msg
                     self._handle_preview_ready(dlg, key, result, error)
+                elif kind == "series_discovery_ready":
+                    _, dlg, found, error = msg
+                    self._handle_series_discovery(dlg, found, error)
+                elif kind == "series_proposal_ready":
+                    _, dlg, folder, rid, proposal, error = msg
+                    self._handle_series_proposal(dlg, folder, rid, proposal, error)
                 elif kind == "startup_preflight":
                     checks = msg[1]
                     ok = sum(1 for c in checks if getattr(c, "status", "") == "ok")

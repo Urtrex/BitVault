@@ -99,6 +99,7 @@ class Config:
     ignore_source_folders: list[str] = field(default_factory=list)
     delete_backups_on_success: bool = True
     metadata: MetadataConfig = field(default_factory=MetadataConfig)
+    config_path: Path | None = None
 
 
 def _p(value: Any) -> Path:
@@ -223,4 +224,4 @@ def load_config(path: str | Path) -> Config:
                   audio=audio, subtitles=subtitles, series=series,
                   ignore_source_folders=ignore_folders,
                   delete_backups_on_success=delete_backups,
-                  metadata=metadata)
+                  metadata=metadata, config_path=cfg_path)
