@@ -147,9 +147,11 @@ def describe_task(task: EpisodeTask, settings: EncodeSettings) -> list[str]:
                  + f"; chapters: {settings.chapters}")
     if task.source_path is not None:
         lines.append(f"      source: {task.source_path.name}")
-    if task.old_path is not None:
-        lines.append(f"      replaces: {task.old_path.name}"
-                     + (f"  (backup -> {task.backup_path})" if task.backup_path else ""))
+    if task.old_paths:
+        names = ", ".join(p.name for p in task.old_paths)
+        backup_dir = task.backup_paths[0].parent if task.backup_paths else None
+        lines.append(f"      replaces: {names}"
+                     + (f"  (backup -> {backup_dir})" if backup_dir else ""))
     return lines
 
 
@@ -464,11 +466,14 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                              label=disc.label, units=task.ep_end - task.ep_start + 1)
                         continue
                     try:
-                        if task.old_path is not None and task.old_path.exists():
-                            if task.backup_path is not None:
-                                atomic_copy(task.old_path, task.backup_path)
-                                verify_size(task.backup_path,
-                                            task.old_path.stat().st_size)
+                        for old_path, backup_path in zip(
+                                task.old_paths,
+                                task.backup_paths + [None] * len(task.old_paths)):
+                            if old_path.exists():
+                                if backup_path is not None:
+                                    atomic_copy(old_path, backup_path)
+                                    verify_size(backup_path,
+                                                old_path.stat().st_size)
                         local_size = res.out_path.stat().st_size
                         atomic_copy(res.out_path, task.target)
                         verify_size(task.target, local_size)
@@ -482,8 +487,9 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                         if remote_errors:
                             raise RuntimeError("remote verification: "
                                                + "; ".join(remote_errors))
-                        if task.old_path is not None and task.old_path.exists():
-                            task.old_path.unlink()
+                        for old_path in task.old_paths:
+                            if old_path.exists():
+                                old_path.unlink()
                         state.mark_done(disc.source,
                                         int(task.title.get("Index", 0)),
                                         task.target,
@@ -496,8 +502,9 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                         log(f"  [OK] {task.target.name} placed "
                             f"({local_size / (1024 * 1024):.1f} MB, "
                             f"encode {res.elapsed:.0f}s)"
-                            + (f"; old file backed up: {task.backup_path}"
-                               if task.backup_path else ""))
+                            + (f"; old file(s) backed up: "
+                               f"{', '.join(p.name for p in task.old_paths)}"
+                               if task.backup_paths else ""))
                         emit(event="episode", status="ok", target=task.target.name,
                              label=disc.label, units=task.ep_end - task.ep_start + 1)
                     except Exception as exc:  # noqa: BLE001
@@ -631,7 +638,7 @@ def _plan_files_disc(disc: dict, hb: str, ffprobe: str,
         action = "skip_existing" if target.exists() else "encode"
         tasks.append(EpisodeTask(title=title, duration=dur, season=season,
                                  ep_start=ep, ep_end=ep, target=target,
-                                 old_path=None, backup_path=None,
+                                 old_paths=[], backup_paths=[],
                                  action=action, source_path=path))
     return tasks
 

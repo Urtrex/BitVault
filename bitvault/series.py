@@ -52,9 +52,9 @@ class EpisodeTask:
     ep_start: int
     ep_end: int
     target: Path
-    old_path: Path | None
-    backup_path: Path | None
-    action: str  # "encode" of "skip_existing"
+    old_paths: list[Path] = field(default_factory=list)
+    backup_paths: list[Path] = field(default_factory=list)
+    action: str = "encode"  # "encode" of "skip_existing"
     source_path: Path | None = None
 
 
@@ -308,6 +308,18 @@ def auto_remaining(state: dict) -> int:
     return total
 
 
+def _old_paths_for_range(dest_index: DestShowIndex, season: int,
+                         ep_start: int, ep_end: int) -> list[Path]:
+    """All existing non-MKV Plex files overlapping an episode range."""
+    out: list[Path] = []
+    for f in dest_index.files:
+        if f.season != season or f.path.suffix.lower() == ".mkv":
+            continue
+        if f.ep_start <= ep_end and f.ep_end >= ep_start and f.path not in out:
+            out.append(f.path)
+    return out
+
+
 def _make_auto_task(title: dict, dur: float, season: int, ep_start: int,
                     ep_end: int, dest_index: DestShowIndex,
                     backup_show_root: Path, scfg: SeriesConfig,
@@ -317,25 +329,25 @@ def _make_auto_task(title: dict, dur: float, season: int, ep_start: int,
     base_name = (f"{scfg.show} - S{season:02d}E{ep_start:02d}"
                  + (f"-E{ep_end:02d}" if ep_end > ep_start else ""))
     target = season_dir / (base_name + ".mkv")
-    old_path: Path | None = None
+    old_paths: list[Path] = []
     if existing_file is not None:
-        if existing_file.path.suffix.lower() == ".mp4":
-            old_path = existing_file.path
-        else:
+        if existing_file.path.suffix.lower() == ".mkv":
             target = existing_file.path
+        else:
+            old_paths = _old_paths_for_range(dest_index, season, ep_start, ep_end)
+            if existing_file.path not in old_paths:
+                old_paths.insert(0, existing_file.path)
     elif not target.exists():
-        for f in dest_index.files:
-            if (f.season == season and f.ep_start == ep_start
-                    and f.ep_end == ep_end and f.path.suffix.lower() == ".mp4"):
-                old_path = f.path
-                break
-    backup_path = None
-    if old_path is not None and scfg.backup_existing:
-        backup_path = backup_show_root / season_dir.name / old_path.name
+        old_paths = _old_paths_for_range(dest_index, season, ep_start, ep_end)
+    backup_paths: list[Path] = []
+    if old_paths and scfg.backup_existing:
+        backup_paths = [backup_show_root / season_dir.name / old.name
+                        for old in old_paths]
     action = "skip_existing" if target.exists() else "encode"
     return EpisodeTask(title=title, duration=dur, season=season,
                        ep_start=ep_start, ep_end=ep_end, target=target,
-                       old_path=old_path, backup_path=backup_path, action=action)
+                       old_paths=old_paths, backup_paths=backup_paths,
+                       action=action)
 
 
 def _sequential_plan(disc: DiscJob, cands: list[tuple[dict, float]],
@@ -698,20 +710,17 @@ def plan_disc_tasks(disc: DiscJob, titles: list[dict],
         base_name = (f"{scfg.show} - S{season:02d}E{ep_start:02d}"
                      + (f"-E{ep_end:02d}" if ep_end > ep_start else ""))
         target = season_dir / (base_name + ".mkv")
-        old_path: Path | None = None
+        old_paths: list[Path] = []
         if not target.exists():
-            for f in dest_index.files:
-                if (f.season == season and f.ep_start == ep_start
-                        and f.ep_end == ep_end and f.path.suffix.lower() == ".mp4"):
-                    old_path = f.path
-                    break
-        backup_path = None
-        if old_path is not None and scfg.backup_existing:
-            backup_path = backup_show_root / season_dir.name / old_path.name
+            old_paths = _old_paths_for_range(dest_index, season, ep_start, ep_end)
+        backup_paths: list[Path] = []
+        if old_paths and scfg.backup_existing:
+            backup_paths = [backup_show_root / season_dir.name / old.name
+                            for old in old_paths]
         action = "skip_existing" if target.exists() else "encode"
         tasks.append(EpisodeTask(title=title, duration=dur, season=season,
                                  ep_start=ep_start, ep_end=ep_end, target=target,
-                                 old_path=old_path, backup_path=backup_path,
+                                 old_paths=old_paths, backup_paths=backup_paths,
                                  action=action))
         pos += u
     if pos != disc.end + 1:
