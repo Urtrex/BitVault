@@ -225,8 +225,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
         except PlanningError as exc:
             log(f"ERROR: {exc}")
             return False
-        if scfg.match_by_duration:
-            log("Reading existing Plex durations for duration matching...")
+        if dest_index.files:
+            log("Reading existing Plex durations for duration matching (cached)...")
             for f in dest_index.files:
                 try:
                     dur_s = ffprobe_duration_cached(cache, ffprobe, f.path)
