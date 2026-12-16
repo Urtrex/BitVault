@@ -84,6 +84,7 @@ class SeriesConfig:
     typical_episode_minutes: float = 0.0
     use_disc_label_counts: bool = False
     match_by_duration: bool = False
+    metadata_mapping: bool = True
 
 
 @dataclass
@@ -186,6 +187,7 @@ def load_config(path: str | Path) -> Config:
             typical_episode_minutes=float(val.get("typical_episode_minutes", 0.0)),
             use_disc_label_counts=bool(val.get("use_disc_label_counts", False)),
             match_by_duration=bool(val.get("match_by_duration", False)),
+            metadata_mapping=bool(val.get("metadata_mapping", True)),
         )
 
     ignore_folders = [str(x) for x in raw.get("movies", {}).get(

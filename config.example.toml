@@ -119,3 +119,6 @@ prefer_surround_audio = false
 backup_existing = true
 # match_by_duration = true
 # use_disc_label_counts = true
+# Use TMDB/TVmaze episode runtimes as a fallback when mapping discs (default true;
+# set false to work entirely offline / without metadata requests).
+# metadata_mapping = true

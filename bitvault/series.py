@@ -240,6 +240,28 @@ def _discover_auto_discs(cfg: Config, scfg: SeriesConfig,
 
 
 DURATION_TOLERANCE = 21.0  # seconds; source scan vs existing Plex duration difference
+METADATA_MIN_TOLERANCE = 90.0  # seconds; metadata runtimes are rounded or vary by cut
+
+
+def _metadata_tolerance(expected: float) -> float:
+    return max(METADATA_MIN_TOLERANCE, expected * 0.06)
+
+
+def _expected_for_file(f: DestFile, dest_durations: dict[Path, float],
+                       metadata_runtimes: dict[tuple[int, int], float] | None
+                       ) -> tuple[float, float] | None:
+    dd = dest_durations.get(f.path)
+    if dd is not None:
+        return dd, DURATION_TOLERANCE
+    if metadata_runtimes:
+        total = 0.0
+        for ep in range(f.ep_start, f.ep_end + 1):
+            rt = metadata_runtimes.get((f.season, ep))
+            if rt is None:
+                return None
+            total += rt
+        return total, _metadata_tolerance(total)
+    return None
 
 
 def _files_for_season(dest_index: DestShowIndex, season: int | None) -> list[DestFile]:
@@ -319,7 +341,9 @@ def _make_auto_task(title: dict, dur: float, season: int, ep_start: int,
 def _sequential_plan(disc: DiscJob, cands: list[tuple[dict, float]],
                      scfg: SeriesConfig, group: dict,
                      dest_index: DestShowIndex, backup_show_root: Path,
-                     show_dir: Path) -> tuple[list[EpisodeTask], list[tuple[int, int]]]:
+                     show_dir: Path,
+                     metadata_runtimes: dict[tuple[int, int], float] | None = None
+                     ) -> tuple[list[EpisodeTask], list[tuple[int, int]]]:
     """Sequential unit mapping for one disc without mutating the group."""
     # Bonus/extras discs are skipped silently when there are no episode candidates.
     if scfg.prefer_surround_audio:
@@ -338,6 +362,10 @@ def _sequential_plan(disc: DiscJob, cands: list[tuple[dict, float]],
     durs = [d for _, d in cands]
     if scfg.typical_episode_minutes and scfg.typical_episode_minutes > 0:
         base = scfg.typical_episode_minutes * 60.0
+    elif metadata_runtimes:
+        remaining_rts = [metadata_runtimes[(s, e)] for s, e in group["units"]
+                         if (s, e) in metadata_runtimes]
+        base = statistics.median(remaining_rts) if remaining_rts else statistics.median(durs)
     else:
         base = statistics.median(durs)
     units = [max(1, int(round(d / base))) for d in durs]
@@ -398,44 +426,62 @@ def _duration_fallback_plan(disc: DiscJob, cands: list[tuple[dict, float]],
                             group: dict, dest_index: DestShowIndex,
                             backup_show_root: Path, scfg: SeriesConfig,
                             show_dir: Path,
-                            dest_durations: dict[Path, float]) -> tuple[list[EpisodeTask], set[tuple[int, int]]]:
-    """Fallback: match source titles to remaining Plex files by duration."""
-    if not dest_durations:
+                            dest_durations: dict[Path, float],
+                            metadata_runtimes: dict[tuple[int, int], float] | None = None
+                            ) -> tuple[list[EpisodeTask], set[tuple[int, int]]]:
+    """Fallback: match source titles to remaining episodes/Plex files by duration."""
+    if not dest_durations and not metadata_runtimes:
         return [], set()
     remaining_units = set(group["units"])
-    available: list[tuple[DestFile, float, set[tuple[int, int]]]] = []
+    # Each entry: (season, ep_start, ep_end, episode_pairs, expected, tolerance,
+    #              existing DestFile or None, used flag).
+    available: list[dict] = []
+    covered_eps: set[tuple[int, int]] = set()
     for f in group.get("files") or []:
-        dd = dest_durations.get(f.path)
-        if dd is None:
-            continue
         file_eps = {(f.season, ep) for ep in range(f.ep_start, f.ep_end + 1)}
         if not (file_eps & remaining_units):
             continue
-        available.append((f, dd, file_eps))
+        covered_eps.update(file_eps)
+        expected_info = _expected_for_file(f, dest_durations, metadata_runtimes)
+        if expected_info is None:
+            continue
+        expected, tol = expected_info
+        available.append({
+            "season": f.season, "ep_start": f.ep_start, "ep_end": f.ep_end,
+            "eps": file_eps, "expected": expected, "tol": tol,
+            "existing": f, "used": False,
+        })
+    if metadata_runtimes:
+        for season, ep in sorted(remaining_units - covered_eps):
+            rt = metadata_runtimes.get((season, ep))
+            if rt is None or rt <= 0:
+                continue
+            available.append({
+                "season": season, "ep_start": ep, "ep_end": ep,
+                "eps": {(season, ep)}, "expected": rt,
+                "tol": _metadata_tolerance(rt), "existing": None, "used": False,
+            })
     if not available:
         return [], set()
-    used_paths: set[str] = set()
     used_eps: set[tuple[int, int]] = set()
     tasks: list[EpisodeTask] = []
     for title, dur in cands:
-        best: tuple[DestFile, set[tuple[int, int]]] | None = None
+        best: dict | None = None
         best_diff = 1e18
-        for f, dd, file_eps in available:
-            key = str(f.path)
-            if key in used_paths:
+        for entry in available:
+            if entry["used"]:
                 continue
-            diff = abs(dur - dd)
-            if diff < best_diff:
+            diff = abs(dur - float(entry["expected"]))
+            if diff <= float(entry["tol"]) and diff < best_diff:
                 best_diff = diff
-                best = (f, file_eps)
-        if best is not None and best_diff <= DURATION_TOLERANCE:
-            f, file_eps = best
-            used_paths.add(str(f.path))
-            used_eps.update(file_eps & remaining_units)
+                best = entry
+        if best is not None:
+            best["used"] = True
+            used_eps.update(set(best["eps"]) & remaining_units)
             tasks.append(_make_auto_task(
-                title, dur, f.season, f.ep_start, f.ep_end,
-                dest_index, backup_show_root, scfg, show_dir,
-                existing_file=f))
+                title, dur, int(best["season"]), int(best["ep_start"]),
+                int(best["ep_end"]), dest_index, backup_show_root, scfg,
+                show_dir, existing_file=best["existing"]))
     return tasks, used_eps
 
 
@@ -448,18 +494,45 @@ def _dest_file_for_task(task: EpisodeTask,
     return None
 
 
+def _expected_for_task(task: EpisodeTask, group: dict,
+                       dest_durations: dict[Path, float],
+                       metadata_runtimes: dict[tuple[int, int], float] | None = None
+                       ) -> tuple[float, float] | None:
+    f = _dest_file_for_task(task, group)
+    if f is not None:
+        info = _expected_for_file(f, dest_durations, metadata_runtimes)
+        if info is not None:
+            return info
+    if metadata_runtimes:
+        total = 0.0
+        for ep in range(task.ep_start, task.ep_end + 1):
+            rt = metadata_runtimes.get((task.season, ep))
+            if rt is None:
+                return None
+            total += rt
+        return total, _metadata_tolerance(total)
+    return None
+
+
 def _fit_score(tasks: list[EpisodeTask], group: dict,
-               dest_durations: dict[Path, float]) -> tuple[list[float], int]:
-    """Return known duration differences and count of tasks without known duration."""
+               dest_durations: dict[Path, float],
+               metadata_runtimes: dict[tuple[int, int], float] | None = None
+               ) -> tuple[list[float], int, int]:
+    """Return duration differences, unknown count and out-of-tolerance count."""
     diffs: list[float] = []
     unknown = 0
+    bad = 0
     for task in tasks:
-        f = _dest_file_for_task(task, group)
-        if f is None or f.path not in dest_durations:
+        info = _expected_for_task(task, group, dest_durations, metadata_runtimes)
+        if info is None:
             unknown += 1
             continue
-        diffs.append(abs(task.duration - dest_durations[f.path]))
-    return diffs, unknown
+        expected, tol = info
+        diff = abs(task.duration - expected)
+        diffs.append(diff)
+        if diff > tol:
+            bad += 1
+    return diffs, unknown, bad
 
 
 def plan_auto_disc_tasks(disc: DiscJob, titles: list[dict],
@@ -467,7 +540,9 @@ def plan_auto_disc_tasks(disc: DiscJob, titles: list[dict],
                          backup_show_root: Path, scfg: SeriesConfig,
                          show_dir: Path,
                          dest_durations: dict[Path, float] | None = None,
-                         match_by_duration: bool = False) -> list[EpisodeTask]:
+                         match_by_duration: bool = False,
+                         metadata_runtimes: dict[tuple[int, int], float] | None = None
+                         ) -> list[EpisodeTask]:
     """Map a disc's episode titles to destination episodes.
 
     Default: sequential mapping using duration-based episode units, with an
@@ -487,18 +562,21 @@ def plan_auto_disc_tasks(disc: DiscJob, titles: list[dict],
         for title, dur in cands:
             best: DestFile | None = None
             best_diff = 1e18
+            best_tol = DURATION_TOLERANCE
             for f in group["files"]:
                 key = str(f.path)
                 if key in group["matched"]:
                     continue
-                dd = durations.get(f.path)
-                if dd is None:
+                expected_info = _expected_for_file(f, durations, metadata_runtimes)
+                if expected_info is None:
                     continue
+                dd, tol = expected_info
                 diff = abs(dur - dd)
-                if diff < best_diff:
+                if diff <= tol and diff < best_diff:
                     best_diff = diff
+                    best_tol = tol
                     best = f
-            if best is not None and best_diff <= DURATION_TOLERANCE:
+            if best is not None and best_diff <= best_tol:
                 group["matched"].add(str(best.path))
                 tasks.append(_make_auto_task(
                     title, dur, best.season, best.ep_start, best.ep_end,
@@ -511,32 +589,40 @@ def plan_auto_disc_tasks(disc: DiscJob, titles: list[dict],
     seq_used: list[tuple[int, int]] = []
     try:
         seq_tasks, seq_used = _sequential_plan(
-            disc, cands, scfg, group, dest_index, backup_show_root, show_dir)
+            disc, cands, scfg, group, dest_index, backup_show_root, show_dir,
+            metadata_runtimes=metadata_runtimes)
     except PlanningError as exc:
         seq_error = exc
 
     durations = dest_durations or {}
     use_fallback = seq_error is not None
-    if seq_error is None and seq_tasks and durations:
-        seq_diffs, unknown = _fit_score(seq_tasks, group, durations)
-        if not unknown and seq_diffs and any(d > DURATION_TOLERANCE for d in seq_diffs):
-            # Sequential mapping disagrees with the existing Plex durations;
-            # try duration matching and keep it if it fits better.
-            fb_tasks, _fb_used = _duration_fallback_plan(
+    precomputed_fallback: tuple[list[EpisodeTask], set[tuple[int, int]]] | None = None
+    if seq_error is None and seq_tasks and (durations or metadata_runtimes):
+        seq_diffs, unknown, seq_bad = _fit_score(
+            seq_tasks, group, durations, metadata_runtimes)
+        if not unknown and seq_bad > 0:
+            # Sequential mapping disagrees with known durations; try duration
+            # matching (Plex durations and/or metadata runtimes) and keep it
+            # when it fits better.
+            fb_tasks, fb_used = _duration_fallback_plan(
                 disc, cands, group, dest_index, backup_show_root, scfg,
-                show_dir, durations)
+                show_dir, durations, metadata_runtimes=metadata_runtimes)
             if fb_tasks:
-                fb_diffs, _fb_unknown = _fit_score(fb_tasks, group, durations)
-                if fb_diffs:
-                    seq_avg = sum(seq_diffs) / len(seq_diffs)
-                    fb_avg = sum(fb_diffs) / len(fb_diffs)
-                    if fb_avg < seq_avg:
-                        use_fallback = True
+                fb_diffs, _fb_unknown, fb_bad = _fit_score(
+                    fb_tasks, group, durations, metadata_runtimes)
+                seq_avg = (sum(seq_diffs) / len(seq_diffs)) if seq_diffs else 1e18
+                fb_avg = (sum(fb_diffs) / len(fb_diffs)) if fb_diffs else 1e18
+                if fb_bad < seq_bad or (fb_bad == seq_bad and fb_avg < seq_avg):
+                    use_fallback = True
+                    precomputed_fallback = (fb_tasks, fb_used)
 
     if use_fallback:
-        fb_tasks, fb_used = _duration_fallback_plan(
-            disc, cands, group, dest_index, backup_show_root, scfg,
-            show_dir, durations)
+        if precomputed_fallback is not None:
+            fb_tasks, fb_used = precomputed_fallback
+        else:
+            fb_tasks, fb_used = _duration_fallback_plan(
+                disc, cands, group, dest_index, backup_show_root, scfg,
+                show_dir, durations, metadata_runtimes=metadata_runtimes)
         if fb_tasks:
             group["units"] = [u for u in group["units"] if u not in fb_used]
             return fb_tasks

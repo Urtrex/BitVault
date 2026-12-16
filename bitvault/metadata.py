@@ -44,6 +44,7 @@ class TitleCandidate:
     overview: str = ""
     popularity: float = 0.0
     seasons: list[tuple[int, int]] = field(default_factory=list)
+    episodes: list[dict] = field(default_factory=list)
     score: float = 0.0
 
     @property
@@ -367,12 +368,15 @@ class MetadataClient:
                 popularity=float(item.get("score") or 0.0)))
         return _rank(query, None, cands)
 
-    def _tvmaze_tv_seasons(self, show_id: int) -> list[tuple[int, int]]:
+    def _tvmaze_episodes(self, show_id: int) -> list[dict]:
         url = f"{TVMAZE_BASE}/shows/{show_id}/episodes"
         cache_key = f"tvmaze:episodes:{show_id}"
         data = self._request_json(cache_key, url)
+        return list(data or [])
+
+    def _tvmaze_tv_seasons(self, show_id: int) -> list[tuple[int, int]]:
         counts: dict[int, int] = {}
-        for ep in data or []:
+        for ep in self._tvmaze_episodes(show_id):
             season = ep.get("season")
             if isinstance(season, int) and season >= 1:
                 counts[season] = counts.get(season, 0) + 1
@@ -417,6 +421,85 @@ class MetadataClient:
             seasons = []
         candidate.seasons = seasons
         return seasons
+
+    def get_tv_episodes(self, candidate: TitleCandidate) -> list[dict]:
+        """Return normalized episode info: season, episode, title, runtime (seconds)."""
+        if candidate.episodes:
+            return candidate.episodes
+        episodes: list[dict] = []
+        if candidate.provider == "tmdb":
+            seasons = candidate.seasons or self._tmdb_tv_seasons(candidate.id)
+            for season_num, _count in seasons:
+                data = self._tmdb_get(
+                    f"/tv/{candidate.id}/season/{season_num}", {})
+                for ep in data.get("episodes") or []:
+                    try:
+                        season = int(ep.get("season_number") or season_num)
+                        number = int(ep.get("episode_number"))
+                    except (TypeError, ValueError):
+                        continue
+                    rt = ep.get("runtime")
+                    runtime = (float(rt) * 60.0
+                               if isinstance(rt, (int, float)) and rt > 0 else 0.0)
+                    episodes.append({
+                        "season": season, "episode": number,
+                        "title": str(ep.get("name") or ""),
+                        "runtime": runtime,
+                    })
+        elif candidate.provider == "tvmaze":
+            for ep in self._tvmaze_episodes(candidate.id):
+                season = ep.get("season")
+                number = ep.get("number")
+                if not (isinstance(season, int) and isinstance(number, int)
+                        and season >= 1):
+                    continue
+                rt = ep.get("runtime")
+                runtime = (float(rt) * 60.0
+                           if isinstance(rt, (int, float)) and rt > 0 else 0.0)
+                episodes.append({
+                    "season": season, "episode": number,
+                    "title": str(ep.get("name") or ""),
+                    "runtime": runtime,
+                })
+        episodes.sort(key=lambda e: (e["season"], e["episode"]))
+        candidate.episodes = episodes
+        return episodes
+
+
+def fetch_episode_info(cfg: Config, show_name: str) -> dict[tuple[int, int], dict]:
+    """Look up episode titles/runtimes for a show, ignoring network/key errors."""
+    client = None
+    try:
+        client = MetadataClient(cfg)
+        query, year = query_from_name(show_name)
+        candidates = client.search_tv(query, year)
+        if not candidates:
+            return {}
+        best = candidates[0]
+        if best.score and best.score < 0.5:
+            return {}
+        result: dict[tuple[int, int], dict] = {}
+        for ep in client.get_tv_episodes(best):
+            result[(int(ep["season"]), int(ep["episode"]))] = ep
+        return result
+    except Exception:  # noqa: BLE001
+        return {}
+    finally:
+        if client is not None:
+            client.close()
+
+
+def fetch_episode_runtimes(cfg: Config, show_name: str) -> dict[tuple[int, int], float]:
+    info = fetch_episode_info(cfg, show_name)
+    out: dict[tuple[int, int], float] = {}
+    for key, ep in info.items():
+        try:
+            runtime = float(ep.get("runtime") or 0.0)
+        except (TypeError, ValueError):
+            runtime = 0.0
+        if runtime > 0:
+            out[key] = runtime
+    return out
 
 
 def derive_season_lengths(client: MetadataClient, candidate: TitleCandidate,

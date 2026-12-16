@@ -13,6 +13,7 @@ from .analyzer import EncodeSettings, build_encode_args, duration_seconds, make_
 from .cache import MediaCache, ffprobe_duration_cached, scan_titles_cached
 from .config import Config, SeriesConfig
 from .handbrake import run_encode
+from .metadata import fetch_episode_runtimes
 from .power import AwakeGuard
 from .probe import verify_output
 from .series import (
@@ -218,6 +219,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                 pre_skipped[idx] = expected
     auto_state = None
     dest_durations: dict[Path, float] = {}
+    metadata_runtimes: dict[tuple[int, int], float] = {}
     if is_auto:
         try:
             auto_state = prepare_auto_state(
@@ -234,6 +236,12 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                         dest_durations[f.path] = dur_s
                 except Exception:  # noqa: BLE001
                     pass
+        if scfg.metadata_mapping:
+            metadata_runtimes = fetch_episode_runtimes(cfg, scfg.show)
+            if metadata_runtimes:
+                log(f"Loaded metadata runtimes for {len(metadata_runtimes)} episode(s).")
+            else:
+                log("No metadata episode runtimes available; using duration heuristics.")
     emit(event="job_start", total_episodes=len(cumulative), discs=len(discs),
          show=scfg.show, mode="dry_run" if dry_run else "run")
     if dry_run:
@@ -267,7 +275,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                     tasks = plan_auto_disc_tasks(
                         disc, titles, dest_index, auto_state, backup_show_root,
                         scfg, show_dir, dest_durations=dest_durations,
-                        match_by_duration=scfg.match_by_duration)
+                        match_by_duration=scfg.match_by_duration,
+                        metadata_runtimes=metadata_runtimes)
                     if not tasks:
                         log("  (no episode titles on this disc - bonus/extra disc, skipping)")
                 else:
@@ -369,7 +378,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                     tasks = plan_auto_disc_tasks(
                         disc, titles, dest_index, auto_state, backup_show_root,
                         scfg, show_dir, dest_durations=dest_durations,
-                        match_by_duration=scfg.match_by_duration)
+                        match_by_duration=scfg.match_by_duration,
+                        metadata_runtimes=metadata_runtimes)
                     if not tasks:
                         log("  (no episode titles on this disc - bonus/extra disc, skipping)")
                 else:
