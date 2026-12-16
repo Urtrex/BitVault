@@ -34,6 +34,8 @@ decomb = true
 container = 'av_mkv'
 # Number of episodes encoded in parallel per disc.
 max_parallel_encodes = 2
+# Number of upcoming discs copied in parallel (prefetch window; 1 = one ahead).
+max_parallel_copies = 1
 # Allowed duration difference (seconds) when verifying an output file.
 duration_tolerance_seconds = 3.0
 
@@ -76,6 +78,9 @@ timeout_seconds = 15
 # succeeds these backup copies are also permanently deleted by default to
 # avoid filling the disk. Set this to false if you want to keep the backups.
 delete_backups_on_success = true
+# 0 = remove backups immediately after a successful job (default).
+# Set e.g. 48 to keep backups for 48 hours and purge expired ones at startup.
+keep_backups_hours = 0
 
 [movies]
 # Source folders that should NOT be offered as movies (personal projects,

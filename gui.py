@@ -32,6 +32,7 @@ from bitvault.metadata import (
     tmdb_key_source,
 )
 from bitvault.lock import LockError, SingleInstanceLock
+from bitvault.maintenance import startup_cleanup
 from bitvault.movies import run_movie_entry, scan_movie_entries
 from bitvault.overrides import (
     discard_override, load_overrides, parse_assignment, save_overrides,
@@ -145,6 +146,10 @@ class BitVaultGUI:
             self.index_status.set("Configuration error")
         else:
             self._append_log(f"{APP_NAME} ready. Config: {CONFIG_PATH}")
+            try:
+                startup_cleanup(self.cfg, log=self._append_log)
+            except Exception as exc:  # noqa: BLE001
+                self._append_log(f"Startup cleanup warning: {exc}")
             self._start_index_scan()
             if "--self-test" not in sys.argv:
                 threading.Thread(target=self._startup_validation_worker,

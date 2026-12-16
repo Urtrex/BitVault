@@ -17,6 +17,7 @@ from .metadata import fetch_episode_runtimes
 from .overrides import apply_overrides, load_overrides
 from .power import AwakeGuard
 from .probe import verify_output
+from .report import write_job_reports
 from .series import (
     DISC_RE, DestShowIndex, DiscJob, EpisodeTask, PlanningError,
     all_episodes_complete, auto_remaining, auto_show_complete, build_cumulative,
@@ -175,7 +176,15 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                should_pause: PauseCB = None,
                only_discs: set[int] | None = None,
                cache: MediaCache | None = None) -> bool:
+    report_events: list[dict] = []
+
     def emit(**kw) -> None:
+        report_events.append(dict(kw))
+        if kw.get("event") == "job_end":
+            try:
+                write_job_reports(cfg, scfg.show, dry_run, report_events, log)
+            except Exception:  # noqa: BLE001
+                pass
         if progress is not None:
             try:
                 progress(kw)
@@ -329,7 +338,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
         return all_ok
 
     work_root = cfg.paths.work_dir / "work" / _safe(scfg.show)
-    copy_pool = ThreadPoolExecutor(max_workers=1)
+    copy_workers = max(1, int(cfg.encoding.max_parallel_copies))
+    copy_pool = ThreadPoolExecutor(max_workers=copy_workers)
     copy_futures: dict[int, object] = {}
 
     def submit_copy(i: int) -> None:
@@ -339,7 +349,11 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
             d = discs[i]
             copy_futures[i] = copy_pool.submit(atomic_copy, d.source, d.local_copy)
 
-    submit_copy(0)
+    def prefetch_from(i: int) -> None:
+        for j in range(i, min(len(discs), i + copy_workers + 1)):
+            submit_copy(j)
+
+    prefetch_from(0)
     auto_aborted: set = set()
     try:
         for i, disc in enumerate(discs):
@@ -371,7 +385,7 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                     except Exception:  # noqa: BLE001
                         pass
                 permanent_delete(disc.local_copy.parent)
-                submit_copy(i + 1)
+                prefetch_from(i + 1)
                 log(f"\nDisc {disc.label}: skipped (earlier error in this season).")
                 continue
             fut = copy_futures.get(i)
@@ -387,9 +401,9 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                 all_ok = False
                 if is_auto:
                     auto_aborted.add(disc.season)
-                submit_copy(i + 1)
+                prefetch_from(i + 1)
                 continue
-            submit_copy(i + 1)
+            prefetch_from(i + 1)
             log(f"\n=== Disc {disc.label} ready on local disk "
                 f"({disc.local_copy}) ===")
             emit(event="disc_start", label=disc.label, index=i + 1,
@@ -573,7 +587,8 @@ def run_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
             failures += 1
             all_ok = False
 
-    if all_ok and not stopped and cfg.delete_backups_on_success:
+    if (all_ok and not stopped and cfg.delete_backups_on_success
+            and float(cfg.encoding.keep_backups_hours) <= 0):
         freed = permanent_delete(backup_show_root)
         if freed:
             log(f"Backups permanently deleted after successful job "
@@ -685,7 +700,15 @@ def run_files_series(cfg: Config, scfg: SeriesConfig, *, dry_run: bool,
                      should_pause: PauseCB = None,
                      only_discs: set[int] | None = None,
                      cache: MediaCache | None = None) -> bool:
+    report_events: list[dict] = []
+
     def emit(**kw) -> None:
+        report_events.append(dict(kw))
+        if kw.get("event") == "job_end":
+            try:
+                write_job_reports(cfg, scfg.show, dry_run, report_events, log)
+            except Exception:  # noqa: BLE001
+                pass
         if progress is not None:
             try:
                 progress(kw)

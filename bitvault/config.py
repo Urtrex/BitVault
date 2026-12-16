@@ -38,6 +38,8 @@ class EncodingConfig:
     container: str
     max_parallel_encodes: int
     duration_tolerance_seconds: float
+    max_parallel_copies: int = 1
+    keep_backups_hours: float = 0.0
 
 
 @dataclass
@@ -146,6 +148,8 @@ def load_config(path: str | Path) -> Config:
         container=str(e.get("container", "av_mkv")),
         max_parallel_encodes=int(e.get("max_parallel_encodes", 1)),
         duration_tolerance_seconds=float(e.get("duration_tolerance_seconds", 3.0)),
+        max_parallel_copies=int(e.get("max_parallel_copies", 1)),
+        keep_backups_hours=float(raw.get("safety", {}).get("keep_backups_hours", 0.0)),
     )
     if not encoding.quality:
         encoding.quality = {"sd": 22.0, "hd720": 22.0, "hd1080": 21.0,

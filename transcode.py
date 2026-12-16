@@ -15,6 +15,7 @@ from pathlib import Path
 
 from bitvault.config import load_config
 from bitvault.lock import LockError, SingleInstanceLock
+from bitvault.maintenance import startup_cleanup
 from bitvault.pipeline import run_job
 from bitvault.preflight import run_preflight
 from bitvault.state import StateStore
@@ -88,6 +89,7 @@ def _run(args, cfg, only_discs: set[int] | None) -> int:
         return 2
 
     cfg.paths.log_dir.mkdir(parents=True, exist_ok=True)
+    startup_cleanup(cfg, log=print)
     run_log = cfg.paths.log_dir / ("run_" + datetime.now().strftime("%Y%m%d_%H%M%S")
                                    + ("_dryrun" if args.dry_run else "") + ".log")
 
